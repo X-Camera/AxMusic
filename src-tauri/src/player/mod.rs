@@ -2,6 +2,7 @@
 //! See docs/技术架构.md §2. Interface kept swappable for a future backend.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -23,12 +24,23 @@ pub struct TrackInfo {
     pub channels: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueueItem {
     pub path: String,
     pub title: String,
     pub duration_ms: u64,
+    /// 歌手（失效条目库内重匹配的线索；旧数据/无标签可为空）
+    #[serde(default)]
+    pub artist: String,
+    /// 文件失效且库内未找回（播放时跳过，界面标「失效」）
+    #[serde(default)]
+    pub missing: bool,
 }
+
+/// 队列失效条目的兜底找回：给定条目（旧路径 + 歌手/歌名/时长线索），
+/// 在工作库里找归档/移动后的新路径；找不到返回 None（调用方跳过并标记失效）。
+/// 播放**不依赖**库：无库/查不到只是退化为跳过，不影响其余曲目。
+pub type QueueHealer = Arc<dyn Fn(&QueueItem) -> Option<String> + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PlayStatus {
@@ -142,6 +154,16 @@ impl Player {
 
     pub fn prev(&mut self) -> Result<Option<TrackInfo>> {
         self.engine.prev()
+    }
+
+    /// 安装队列失效条目的兜底找回（打开失效文件时由播放线程调用）。
+    pub fn set_queue_healer(&self, healer: QueueHealer) {
+        self.engine.set_queue_healer(healer);
+    }
+
+    /// 歌曲路径变更（归档整理/改名）后同步队列与当前曲，避免切歌打在旧路径上。
+    pub fn rewrite_queue_path(&self, old: &str, new: &str) {
+        self.engine.rewrite_queue_path(old, new);
     }
 
     pub fn set_shuffle(&mut self, on: bool) {

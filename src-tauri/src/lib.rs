@@ -23,7 +23,7 @@ mod text_norm;
 mod tray;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager};
 
@@ -74,6 +74,9 @@ pub fn run() {
             };
 
             let mut player = player::Player::new()?;
+            // 队列失效条目兜底找回：文件被归档/移动后按库内信息找回新路径；
+            // 找不回则跳过并标失效（播放不依赖库，无库时行为退化为跳过）
+            player.set_queue_healer(Arc::new(commands::heal_queue_item));
             let boot_vol = if app_settings.restore_volume {
                 app_settings.volume.clamp(0.0, 1.0)
             } else {

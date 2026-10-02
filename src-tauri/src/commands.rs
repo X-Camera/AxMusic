@@ -2072,6 +2072,11 @@ fn apply_song_path_change(
             .map_err(|e| e.to_string())?;
     }
     let _ = crate::playlists::rewrite_path_in_playlists(root, old_path, &new_path);
+    // 播放队列/当前曲同步改写（worker 本地队列一并），否则上一首/下一首打在旧路径上
+    if let Ok(player) = state.player.lock() {
+        player.rewrite_queue_path(&old_path.to_string_lossy(), new_song_path);
+    }
+    persist_play_session(state);
     rescan_track_row(state, &new_path);
     let _ = app.emit("library://changed", track_id);
     Ok(())
@@ -2080,6 +2085,39 @@ fn apply_song_path_change(
 fn path_eq_str(a: &Path, b: &Path) -> bool {
     a.to_string_lossy()
         .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+// ── 队列失效条目兜底找回（播放线程调用） ────────────────────────────
+
+/// 自愈专用 DB 连接缓存（按库路径）：播放线程只读查表，
+/// 不碰 state.db / state.player 全局锁，杜绝锁序纠缠。
+static HEAL_DB: Mutex<Option<(String, LibraryDb)>> = Mutex::new(None);
+
+/// 播放队列失效条目的兜底找回：文件被归档/移动后，按 歌手/歌名/时长/原文件名
+/// 在工作库里找仍存活的新路径；命中则顺手改写歌单里的旧条目并返回新路径。
+/// 找不到（无库/无匹配）返回 None —— 播放侧跳过该曲并标失效，播放不依赖库。
+pub fn heal_queue_item(item: &QueueItem) -> Option<String> {
+    let root = crate::paths::library_root()?;
+    let db_path = crate::paths::library_db_path(&root);
+    let key = db_path.to_string_lossy().to_string();
+    let mut guard = HEAL_DB.lock().ok()?;
+    if guard.as_ref().map(|(k, _)| *k != key).unwrap_or(true) {
+        *guard = Some((key, LibraryDb::open(&db_path).ok()?));
+    }
+    let db = &guard.as_ref()?.1;
+    let hit = db
+        .find_track_for_playlist_rematch(&item.path, &item.artist, &item.title, item.duration_ms)
+        .ok()
+        .flatten()
+        .filter(|t| Path::new(&t.path).is_file())?;
+    let new_path = hit.path;
+    // 歌单条目一并改写（best-effort）：下次打开歌单不再显示缺失
+    let _ = crate::playlists::rewrite_path_in_playlists(
+        &root,
+        Path::new(&item.path),
+        Path::new(&new_path),
+    );
+    Some(new_path)
 }
 
 /// 只修一条归档意见：kind = song_location | song_name | lyrics_location | lyrics_name。

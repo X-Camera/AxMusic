@@ -85,6 +85,21 @@
   font-size: 12px;
 }
 
+/* 失效条目：文件找不到且库内未找回，播放时跳过（可在歌单里清理） */
+.queue-panel-item.missing {
+  opacity: 0.55;
+}
+
+.queue-panel-item-missing {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+}
+
 .queue-panel-item-wrap {
   display: flex;
   align-items: center;

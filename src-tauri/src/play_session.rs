@@ -45,10 +45,19 @@ pub fn save_from_snapshot(snap: &PlayerSnapshot) {
         let _ = fs::remove_file(session_path());
         return;
     }
-    let track = snap.track.as_ref().map(|t| QueueItem {
-        path: t.path.clone(),
-        title: t.title.clone(),
-        duration_ms: t.duration_ms,
+    // 当前曲优先取队列里的同条目（带 artist 线索，恢复后失效自愈才找得准）
+    let track = snap.track.as_ref().map(|t| {
+        snap.queue
+            .iter()
+            .find(|q| q.path == t.path)
+            .cloned()
+            .unwrap_or_else(|| QueueItem {
+                path: t.path.clone(),
+                title: t.title.clone(),
+                duration_ms: t.duration_ms,
+                artist: String::new(),
+                missing: false,
+            })
     });
     save(&PlaySession {
         items: snap.queue.clone(),

@@ -327,6 +327,8 @@ export function trackRowToQueueItem(t: TrackRow): QueueItem {
     path: t.path,
     title: t.title || t.filename,
     duration_ms: t.duration_ms,
+    artist: t.artist,
+    missing: false,
   };
 }
 
@@ -345,6 +347,8 @@ export function entryToQueueItem(e: import("./types").PlaylistEntry): QueueItem 
     path: e.path,
     title: title || e.path.split(/[\\/]/).pop() || e.path,
     duration_ms: e.duration_ms,
+    artist: e.track?.artist || e.artist,
+    missing: false,
   };
 }
 
@@ -353,6 +357,8 @@ export function folderFileToQueueItem(f: import("./types").FolderFile): QueueIte
     path: f.path,
     title: f.title || f.name,
     duration_ms: f.duration_ms,
+    artist: f.artist,
+    missing: false,
   };
 }
 

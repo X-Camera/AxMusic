@@ -32,7 +32,7 @@ export function QueuePanel() {
         queue.map((q) => ({
           path: q.path,
           title: q.title,
-          artist: "",
+          artist: q.artist,
           duration_ms: q.duration_ms,
         })),
       );
@@ -80,7 +80,7 @@ export function QueuePanel() {
             renderRow={(q, i) => (
               <div className="queue-panel-item-wrap">
                 <button
-                  className={`queue-panel-item${i === queueIndex ? " active" : ""}`}
+                  className={`queue-panel-item${i === queueIndex ? " active" : ""}${q.missing ? " missing" : ""}`}
                   role="option"
                   aria-selected={i === queueIndex}
                   onClick={() => void playQueueAt(queue, i)}
@@ -88,13 +88,14 @@ export function QueuePanel() {
                   <span className="queue-panel-item-title">
                     {q.title || q.path.split(/[\\/]/).pop()}
                   </span>
+                  {q.missing && <span className="queue-panel-item-missing">失效</span>}
                   <span className="mono tertiary">{formatTime(q.duration_ms)}</span>
                 </button>
                 <FavoriteHeart
                   item={{
                     path: q.path,
                     title: q.title,
-                    artist: "",
+                    artist: q.artist,
                     duration_ms: q.duration_ms,
                   }}
                   size={13}

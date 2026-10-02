@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import { api } from "../lib/api";
+import { friendlyErr } from "../lib/errors";
 import type { PlayerSnapshot, QueueItem, RepeatMode, RouteId, TrackInfo } from "../lib/types";
 
 interface AppState {
@@ -78,6 +79,16 @@ let playerRev = 0;
 /** 在途控制写入数：写入过程中轮询直接跳过，避免旧快照回写 */
 let writesInFlight = 0;
 
+/** 错误透传成 toast（快照取出即清，与轮询同一通道；同文案可再弹） */
+function pushPlayerError(msg: string) {
+  useApp.setState((s) => ({ playerError: { msg, seq: (s.playerError?.seq ?? 0) + 1 } }));
+}
+
+/** 快照携带的引擎错误：点播/切歌的返回快照同样要弹，不只是轮询 */
+function surfaceSnapshotError(p: PlayerSnapshot | null) {
+  if (p?.error) pushPlayerError(p.error);
+}
+
 function beginWrite(): number {
   writesInFlight += 1;
   playerRev += 1;
@@ -141,7 +152,11 @@ export const useApp = create<AppState>((set, get) => ({
     const rev = beginWrite();
     try {
       const p = await api.playFile(path);
+      surfaceSnapshotError(p);
       if (rev === playerRev) set({ player: p });
+    } catch (e) {
+      // 调用失败别静默（void 调用点接不到 rejection）
+      pushPlayerError(friendlyErr(e));
     } finally {
       endWrite();
     }
@@ -171,7 +186,11 @@ export const useApp = create<AppState>((set, get) => ({
         });
       }
       const p = await api.playQueue(items, start);
+      surfaceSnapshotError(p);
       if (rev === playerRev) set({ player: p });
+    } catch (e) {
+      // 队列全失效等失败别静默（void 调用点接不到 rejection）
+      pushPlayerError(friendlyErr(e));
     } finally {
       endWrite();
     }
@@ -188,6 +207,7 @@ export const useApp = create<AppState>((set, get) => ({
         }
       }
       const p = await api.playerEnqueue(items);
+      surfaceSnapshotError(p);
       if (rev === playerRev) set({ player: p });
     } finally {
       endWrite();
@@ -197,6 +217,7 @@ export const useApp = create<AppState>((set, get) => ({
     const rev = beginWrite();
     try {
       const p = await api.playerRemoveAt(index);
+      surfaceSnapshotError(p);
       if (rev === playerRev) set({ player: p });
     } finally {
       endWrite();
@@ -206,6 +227,7 @@ export const useApp = create<AppState>((set, get) => ({
     const rev = beginWrite();
     try {
       const p = await api.playerToggle();
+      surfaceSnapshotError(p);
       if (rev === playerRev) set({ player: p });
     } finally {
       endWrite();
@@ -215,6 +237,7 @@ export const useApp = create<AppState>((set, get) => ({
     const rev = beginWrite();
     try {
       const p = await api.playerNext();
+      surfaceSnapshotError(p);
       if (rev === playerRev) set({ player: p });
     } finally {
       endWrite();
@@ -224,6 +247,7 @@ export const useApp = create<AppState>((set, get) => ({
     const rev = beginWrite();
     try {
       const p = await api.playerPrev();
+      surfaceSnapshotError(p);
       if (rev === playerRev) set({ player: p });
     } finally {
       endWrite();
@@ -237,6 +261,7 @@ export const useApp = create<AppState>((set, get) => ({
     if (prev) set({ player: { ...prev, position_ms: ms } });
     try {
       const p = await api.playerSeek(ms);
+      surfaceSnapshotError(p);
       // 以服务端快照为准（越界会被钳制），不强行回显目标
       if (rev === playerRev) set({ player: p });
     } catch {
@@ -252,6 +277,7 @@ export const useApp = create<AppState>((set, get) => ({
     const rev = beginWrite();
     try {
       const p = await api.playerSetVolume(v);
+      surfaceSnapshotError(p);
       if (rev === playerRev) set({ player: p ?? { ...emptyPlayer(), volume: v } });
     } finally {
       endWrite();
@@ -261,6 +287,7 @@ export const useApp = create<AppState>((set, get) => ({
     const rev = beginWrite();
     try {
       const p = await api.playerSetShuffle(on);
+      surfaceSnapshotError(p);
       if (rev === playerRev) {
         set({
           player: p ?? {
@@ -277,6 +304,7 @@ export const useApp = create<AppState>((set, get) => ({
     const rev = beginWrite();
     try {
       const p = await api.playerSetRepeat(r);
+      surfaceSnapshotError(p);
       if (rev === playerRev) {
         set({
           player: p ?? {

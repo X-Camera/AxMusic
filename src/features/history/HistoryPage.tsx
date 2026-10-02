@@ -83,6 +83,8 @@ function topToQueueItem(t: TopListenItem): QueueItem {
     path: t.path,
     title: t.title || t.path.split(/[\\/]/).pop() || t.path,
     duration_ms: t.track_duration_ms,
+    artist: t.artist,
+    missing: false,
   };
 }
 
@@ -91,6 +93,8 @@ function listenToQueueItem(e: ListenEvent): QueueItem {
     path: e.path,
     title: e.title || e.path.split(/[\\/]/).pop() || e.path,
     duration_ms: e.track_duration_ms,
+    artist: e.artist,
+    missing: false,
   };
 }
 

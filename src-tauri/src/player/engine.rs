@@ -27,7 +27,7 @@ use symphonia::core::units::Time;
 
 use super::replaygain::{self, ReplayGainInfo, ReplayGainMode};
 use super::viz::{self, VizTap};
-use super::{PlayerEngine, PlayStatus, PlayerSnapshot, QueueItem, RepeatMode, TrackInfo};
+use super::{PlayerEngine, PlayStatus, PlayerSnapshot, QueueHealer, QueueItem, RepeatMode, TrackInfo};
 
 const STATUS_STOPPED: u8 = 0;
 const STATUS_PLAYING: u8 = 1;
@@ -58,6 +58,8 @@ enum Cmd {
     RemoveAt { index: usize },
     /// 追加队列（不打断当前曲；与 shared 同步，自动切歌/循环按完整队列走）
     ExtendQueue { items: Vec<QueueItem> },
+    /// 歌曲路径变更（归档整理/改名）：本地队列旧路径改写为新路径，不打断播放
+    RewritePath { old: String, new: String },
     #[allow(dead_code)] // 预留：停止/清理通道（gapless、换输出设备时用）
     Stop,
 }
@@ -89,6 +91,8 @@ struct Shared {
     queue: Mutex<Vec<QueueItem>>,
     queue_index: Mutex<Option<usize>>,
     error: Mutex<Option<String>>,
+    /// 队列失效条目兜底找回（可缺：无库时找不回就跳过）
+    healer: Mutex<Option<QueueHealer>>,
 }
 
 /// 锁中毒恢复：音频回调/worker 里 panic 过也不至于连环炸，错误信息照样能写
@@ -119,6 +123,7 @@ impl Shared {
             queue: Mutex::new(Vec::new()),
             queue_index: Mutex::new(None),
             error: Mutex::new(None),
+            healer: Mutex::new(None),
         }
     }
 
@@ -216,6 +221,94 @@ impl Shared {
             .ok()
             .and_then(|t| t.as_ref().map(|t| t.path.clone()))
     }
+
+    fn queue_healer(&self) -> Option<QueueHealer> {
+        self.healer.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// 把自愈后的条目按旧路径镜像回 shared 队列（worker 本地队列是它的副本）。
+fn mirror_item(shared: &Shared, old_path: &str, item: &QueueItem) {
+    if let Ok(mut q) = shared.queue.lock() {
+        if let Some(slot) = q.iter_mut().find(|x| x.path == old_path) {
+            *slot = item.clone();
+        }
+    }
+}
+
+/// 校验/自愈队列第 `index` 项：
+/// 文件在原地 → 通过；不在 → 兜底找回（库内按歌手/歌名/时长/原文件名重匹配）就地改写路径；
+/// 找不回 → 标 `missing`（界面标「失效」，播放时跳过）。返回是否可播。
+fn heal_at(shared: &Shared, queue: &mut [QueueItem], index: usize) -> bool {
+    let Some(item) = queue.get_mut(index) else {
+        return false;
+    };
+    let old_path = item.path.clone();
+    if Path::new(&old_path).is_file() {
+        if item.missing {
+            item.missing = false;
+            mirror_item(shared, &old_path, item);
+        }
+        return true;
+    }
+    let healed = shared
+        .queue_healer()
+        .and_then(|h| h(item))
+        .filter(|p| Path::new(p).is_file());
+    match healed {
+        Some(new_path) => {
+            item.path = new_path;
+            item.missing = false;
+            mirror_item(shared, &old_path, item);
+            true
+        }
+        None => {
+            if !item.missing {
+                item.missing = true;
+                mirror_item(shared, &old_path, item);
+            }
+            false
+        }
+    }
+}
+
+/// 从 `start` 起沿 `dir`（+1/-1）找第一首可播曲目：
+/// 失效项先自愈（找到新路径就继续用），找不回则标失效跳过。
+/// `wrap` = 是否允许回绕（列表循环关的自动连播不许借失效跳回队首）。
+/// 最多尝试 `queue.len()` 项；返回 (下标, 条目, 跳过数)，全失效/空队列返回 None。
+fn find_playable(
+    shared: &Shared,
+    queue: &mut [QueueItem],
+    start: usize,
+    dir: i64,
+    wrap: bool,
+) -> Option<(usize, QueueItem, usize)> {
+    let len = queue.len();
+    if len == 0 {
+        return None;
+    }
+    let mut skipped = 0usize;
+    let mut idx = start % len;
+    let tries = if wrap {
+        len
+    } else if dir >= 0 {
+        len - idx
+    } else {
+        idx + 1
+    };
+    for _ in 0..tries {
+        if heal_at(shared, queue, idx) {
+            return Some((idx, queue[idx].clone(), skipped));
+        }
+        skipped += 1;
+        idx = (idx as i64 + dir).rem_euclid(len as i64) as usize;
+    }
+    None
+}
+
+/// 跳过失效曲目后的统一提示（中文短句，写清怎么办）。
+fn skipped_message(skipped: usize) -> String {
+    format!("已跳过 {skipped} 首失效曲目（库内未找到，可在歌单里清理）")
 }
 
 /// 为 path 解析并应用响度增益；无标签时后台异步估算（不写文件），完成后再平滑接入
@@ -374,16 +467,49 @@ impl SymphoniaPlayer {
         self.shared.play_mode.store(next, Ordering::SeqCst);
     }
 
+    /// 安装队列失效条目兜底找回（打开失效文件时由播放线程调用）。
+    pub fn set_queue_healer(&self, healer: QueueHealer) {
+        if let Ok(mut g) = self.shared.healer.lock() {
+            *g = Some(healer);
+        }
+    }
+
+    /// 歌曲路径变更（归档整理/改名）后同步队列与当前曲；worker 本地队列一并改写。
+    pub fn rewrite_queue_path(&self, old: &str, new: &str) {
+        let eq = |p: &str| p.eq_ignore_ascii_case(old);
+        if let Ok(mut q) = self.shared.queue.lock() {
+            for item in q.iter_mut() {
+                if eq(&item.path) {
+                    item.path = new.to_string();
+                    item.missing = false;
+                }
+            }
+        }
+        if let Ok(mut t) = self.shared.track.lock() {
+            if let Some(track) = t.as_mut() {
+                if eq(&track.path) {
+                    track.path = new.to_string();
+                }
+            }
+        }
+        let _ = self.cmd_tx.send(Cmd::RewritePath {
+            old: old.to_string(),
+            new: new.to_string(),
+        });
+    }
+
     /// 同步写入 shared（UI 立刻对准本次点击），再下发原子 PlayQueue 打开解码。
+    /// 目标失效时 worker 会先自愈（库内找回新路径），找不回则顺延到第一首可播的；
+    /// 等 worker 定夺后返回**真实**曲目，界面与出声一致。
     pub fn play_queue_at(&mut self, items: Vec<QueueItem>, start: usize) -> Result<TrackInfo> {
-        let item = items
+        let clicked = items
             .get(start)
             .cloned()
             .ok_or_else(|| anyhow!("队列中无此曲目"))?;
         let info = TrackInfo {
-            path: item.path.clone(),
-            title: item.title.clone(),
-            duration_ms: item.duration_ms,
+            path: clicked.path.clone(),
+            title: clicked.title.clone(),
+            duration_ms: clicked.duration_ms,
             sample_rate: self.output_sample_rate,
             channels: 2,
         };
@@ -396,7 +522,7 @@ impl SymphoniaPlayer {
         if let Ok(mut t) = self.shared.track.lock() {
             *t = Some(info.clone());
         }
-        apply_replaygain_for_path(&self.shared, Path::new(&item.path));
+        apply_replaygain_for_path(&self.shared, Path::new(&clicked.path));
         self.shared
             .duration_ms
             .store(info.duration_ms.max(1), Ordering::SeqCst);
@@ -404,8 +530,19 @@ impl SymphoniaPlayer {
         self.shared.track_ended.store(false, Ordering::SeqCst);
         self.shared.status.store(STATUS_PLAYING, Ordering::SeqCst);
         self.shared.request_flush();
-        let _ = self.cmd_tx.send(Cmd::PlayQueue { items, start });
-        Ok(info)
+        self.switch_and_wait(Cmd::PlayQueue { items, start });
+        // 自愈/顺延可能换掉目标曲：以 worker 落定的当前曲为准；全部失效则报错。
+        // 原因从错误通道取走带出去（快照轮询就不会再弹同一条）
+        self.current_track().ok_or_else(|| {
+            let reason = self
+                .shared
+                .error
+                .lock()
+                .ok()
+                .and_then(|mut e| e.take())
+                .unwrap_or_else(|| "队列中没有可播放的曲目".to_string());
+            anyhow!("{}", reason)
+        })
     }
 
     /// 追加到当前播放队列末尾（不打断正在播的曲目；空队列时仅入队等播）。
@@ -1387,32 +1524,49 @@ fn decode_loop(
             match cmd {
                 Cmd::PlayQueue { items, start } => {
                     queue = items;
-                    queue_index = Some(start);
                     history.clear();
                     drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
+                    pending_block = None;
+                    // 目标失效先自愈（库内找回新路径），找不回则顺延到第一首可播的
+                    let picked = find_playable(&shared, &mut queue, start, 1, true);
+                    queue_index = picked.as_ref().map(|(i, _, _)| *i);
                     if let Ok(mut q) = shared.queue.lock() {
                         *q = queue.clone();
                     }
                     if let Ok(mut qi) = shared.queue_index.lock() {
-                        *qi = Some(start);
+                        *qi = queue_index;
                     }
-                    pending_block = None;
-                    if let Some(item) = queue.get(start).cloned() {
-                        let path = PathBuf::from(&item.path);
-                        dec = open_track_full(&shared, &path, Some(start), Some(&item), true);
-                        playing = dec.is_some();
-                        seg_anchor = if playing { Some(0) } else { None };
-                        if playing {
-                            shared.status.store(STATUS_PLAYING, Ordering::SeqCst);
-                            // 锁定下一曲（随机也只抽这一次），供预取与 EOF 共用
-                            let _ = resolve_planned(&shared, &queue, queue_index, &mut planned);
+                    match picked {
+                        Some((idx, item, skipped)) => {
+                            let path = PathBuf::from(&item.path);
+                            dec = open_track_full(&shared, &path, Some(idx), Some(&item), true);
+                            playing = dec.is_some();
+                            seg_anchor = if playing { Some(0) } else { None };
+                            if playing {
+                                shared.status.store(STATUS_PLAYING, Ordering::SeqCst);
+                                // 锁定下一曲（随机也只抽这一次），供预取与 EOF 共用
+                                let _ = resolve_planned(&shared, &queue, queue_index, &mut planned);
+                            }
+                            if skipped > 0 && dec.is_some() {
+                                set_error(&shared, Some(skipped_message(skipped)));
+                            }
                         }
-                    } else {
-                        dec = None;
-                        playing = false;
-                        seg_anchor = None;
-                        shared.status.store(STATUS_STOPPED, Ordering::SeqCst);
+                        None => {
+                            dec = None;
+                            playing = false;
+                            seg_anchor = None;
+                            if let Ok(mut t) = shared.track.lock() {
+                                *t = None;
+                            }
+                            shared.status.store(STATUS_STOPPED, Ordering::SeqCst);
+                            set_error(
+                                &shared,
+                                Some("队列中没有可播放的曲目（文件失效且库内未找到）".into()),
+                            );
+                        }
                     }
+                    // 确认序号：play_queue_at 在等这个信号再返回真实曲目
+                    shared.switch_seq.fetch_add(1, Ordering::SeqCst);
                 }
                 Cmd::Open { path, index } => {
                     pending_block = None;
@@ -1459,6 +1613,8 @@ fn decode_loop(
                                     path: t.path,
                                     title: t.title,
                                     duration_ms: t.duration_ms,
+                                    artist: String::new(),
+                                    missing: false,
                                 })
                         });
                         if let Some(item) = item {
@@ -1582,46 +1738,57 @@ fn decode_loop(
                     position_ms,
                 } => {
                     queue = items;
-                    queue_index = if queue.is_empty() { None } else { Some(start) };
                     history.clear();
                     drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
+                    pending_block = None;
+                    // 上次曲目可能已被归档/移动：先自愈找回新路径，找不回则顺延到第一首可播的
+                    let picked = find_playable(&shared, &mut queue, start, 1, true);
+                    queue_index = picked.as_ref().map(|(i, _, _)| *i);
                     if let Ok(mut q) = shared.queue.lock() {
                         *q = queue.clone();
                     }
                     if let Ok(mut qi) = shared.queue_index.lock() {
                         *qi = queue_index;
                     }
-                    pending_block = None;
-                    if let Some(item) = queue.get(start).cloned() {
-                        let path = PathBuf::from(&item.path);
-                        dec = open_track_full(&shared, &path, Some(start), Some(&item), true);
-                        if let Some(d) = dec.as_mut() {
-                            if seek_decoder(&mut d.inner, position_ms).is_ok() {
-                                d.pending.clear();
-                                if let Some(r) = d.resampler.as_mut() {
-                                    r.reset();
+                    match picked {
+                        Some((idx, item, skipped)) => {
+                            let path = PathBuf::from(&item.path);
+                            dec = open_track_full(&shared, &path, Some(idx), Some(&item), true);
+                            // 只有还是原来那首才接着上次进度（自愈/顺延换曲后从头暂停）
+                            if idx == start {
+                                if let Some(d) = dec.as_mut() {
+                                    if seek_decoder(&mut d.inner, position_ms).is_ok() {
+                                        d.pending.clear();
+                                        if let Some(r) = d.resampler.as_mut() {
+                                            r.reset();
+                                        }
+                                        let rate = shared.sample_rate.load(Ordering::SeqCst).max(1);
+                                        let frames = position_ms.saturating_mul(rate) / 1000;
+                                        shared.position_frames.store(frames, Ordering::SeqCst);
+                                        seg_anchor = Some(frames);
+                                    }
                                 }
-                                let rate = shared.sample_rate.load(Ordering::SeqCst).max(1);
-                                let frames = position_ms.saturating_mul(rate) / 1000;
-                                shared.position_frames.store(frames, Ordering::SeqCst);
-                                seg_anchor = Some(frames);
+                            }
+                            playing = false;
+                            shared.status.store(STATUS_PAUSED, Ordering::SeqCst);
+                            if dec.is_some() {
+                                let _ = resolve_planned(&shared, &queue, queue_index, &mut planned);
+                            }
+                            if skipped > 0 && dec.is_some() {
+                                set_error(&shared, Some(skipped_message(skipped)));
                             }
                         }
-                        playing = false;
-                        shared.status.store(STATUS_PAUSED, Ordering::SeqCst);
-                        if dec.is_some() {
-                            let _ = resolve_planned(&shared, &queue, queue_index, &mut planned);
+                        None => {
+                            dec = None;
+                            playing = false;
+                            seg_anchor = None;
+                            shared.status.store(STATUS_STOPPED, Ordering::SeqCst);
                         }
-                    } else {
-                        dec = None;
-                        playing = false;
-                        seg_anchor = None;
-                        shared.status.store(STATUS_STOPPED, Ordering::SeqCst);
                     }
                 }
                 Cmd::Next => {
                     // 手动下一首：随机则抽下一首；顺序则下标 +1 末尾回绕（不受循环模式限制）
-                    let target = if queue.is_empty() {
+                    let first = if queue.is_empty() {
                         None
                     } else if shared.shuffle() {
                         shuffle_pick(queue.len(), queue_index)
@@ -1631,85 +1798,120 @@ fn decode_loop(
                             None => 0,
                         })
                     };
-                    if let Some(target) = target {
-                        if let Some(item) = queue.get(target).cloned() {
-                            if let Some(prev) = queue_index {
-                                if prev != target {
-                                    history.push(prev);
-                                    if history.len() > 64 {
-                                        history.remove(0);
-                                    }
+                    // 失效曲目先自愈（库内找回新路径），找不回则标失效并顺延到下一首可播的
+                    if let Some((target, item, skipped)) =
+                        first.and_then(|i| find_playable(&shared, &mut queue, i, 1, true))
+                    {
+                        if let Some(prev) = queue_index {
+                            if prev != target {
+                                history.push(prev);
+                                if history.len() > 64 {
+                                    history.remove(0);
                                 }
                             }
-                            let path = PathBuf::from(&item.path);
-                            pending_block = None;
-                            drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
-                            queue_index = Some(target);
-                            if let Ok(mut qi) = shared.queue_index.lock() {
-                                *qi = Some(target);
-                            }
-                            dec = open_track_full(&shared, &path, queue_index, Some(&item), true);
-                            if dec.is_some() {
-                                playing = true;
-                                seg_anchor = Some(0);
-                                shared.status.store(STATUS_PLAYING, Ordering::SeqCst);
-                                let _ =
-                                    resolve_planned(&shared, &queue, queue_index, &mut planned);
-                            }
                         }
+                        let path = PathBuf::from(&item.path);
+                        pending_block = None;
+                        drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
+                        queue_index = Some(target);
+                        if let Ok(mut qi) = shared.queue_index.lock() {
+                            *qi = Some(target);
+                        }
+                        dec = open_track_full(&shared, &path, queue_index, Some(&item), true);
+                        if dec.is_some() {
+                            playing = true;
+                            seg_anchor = Some(0);
+                            shared.status.store(STATUS_PLAYING, Ordering::SeqCst);
+                            let _ = resolve_planned(&shared, &queue, queue_index, &mut planned);
+                        }
+                        if skipped > 0 && dec.is_some() {
+                            set_error(&shared, Some(skipped_message(skipped)));
+                        }
+                    } else if !queue.is_empty() {
+                        // 整队列都失效：停下并说清楚怎么办
+                        pending_block = None;
+                        drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
+                        dec = None;
+                        playing = false;
+                        seg_anchor = None;
+                        if let Ok(mut t) = shared.track.lock() {
+                            *t = None;
+                        }
+                        shared.status.store(STATUS_STOPPED, Ordering::SeqCst);
+                        set_error(
+                            &shared,
+                            Some("队列中没有可播放的曲目（文件失效且库内未找到）".into()),
+                        );
                     }
                     // 确认序号：engine 侧的 next() 在等这个信号再返回新曲目
                     shared.switch_seq.fetch_add(1, Ordering::SeqCst);
                 }
                 Cmd::Prev => {
-                    // 播过 3s 先重头；否则按模式回退
+                    // 播过 3s 先重头；否则按模式回退。目标失效先自愈，找不回标失效继续往回跳
                     let pos = shared.position_ms();
-                    if pos > 3_000 {
-                        if let Some(idx) = queue_index {
-                            if let Some(item) = queue.get(idx).cloned() {
-                                let path = PathBuf::from(&item.path);
-                                pending_block = None;
-                                drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
-                                dec = open_track_full(&shared, &path, Some(idx), Some(&item), true);
-                                if dec.is_some() {
-                                    playing = true;
-                                    seg_anchor = Some(0);
-                                    shared.status.store(STATUS_PLAYING, Ordering::SeqCst);
-                                    let _ =
-                                        resolve_planned(&shared, &queue, queue_index, &mut planned);
-                                }
-                            }
+                    let first = if pos > 3_000 {
+                        queue_index
+                    } else if queue.is_empty() {
+                        None
+                    } else if shared.shuffle() {
+                        history
+                            .pop()
+                            .or_else(|| shuffle_pick(queue.len(), queue_index))
+                    } else {
+                        Some(match queue_index {
+                            Some(0) | None => queue.len() - 1,
+                            Some(i) => i - 1,
+                        })
+                    };
+                    if let Some((target, item, skipped)) =
+                        first.and_then(|i| find_playable(&shared, &mut queue, i, -1, true))
+                    {
+                        let path = PathBuf::from(&item.path);
+                        pending_block = None;
+                        drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
+                        queue_index = Some(target);
+                        if let Ok(mut qi) = shared.queue_index.lock() {
+                            *qi = Some(target);
+                        }
+                        dec = open_track_full(&shared, &path, queue_index, Some(&item), true);
+                        if dec.is_some() {
+                            playing = true;
+                            seg_anchor = Some(0);
+                            shared.status.store(STATUS_PLAYING, Ordering::SeqCst);
+                            let _ = resolve_planned(&shared, &queue, queue_index, &mut planned);
+                        }
+                        if skipped > 0 && dec.is_some() {
+                            set_error(&shared, Some(skipped_message(skipped)));
                         }
                     } else if !queue.is_empty() {
-                        let target = if shared.shuffle() {
-                            history.pop().or_else(|| shuffle_pick(queue.len(), queue_index))
-                        } else {
-                            Some(match queue_index {
-                                Some(0) | None => queue.len() - 1,
-                                Some(i) => i - 1,
-                            })
-                        };
-                        if let Some(target) = target {
-                            if let Some(item) = queue.get(target).cloned() {
-                                let path = PathBuf::from(&item.path);
-                                pending_block = None;
-                                drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
-                                queue_index = Some(target);
-                                if let Ok(mut qi) = shared.queue_index.lock() {
-                                    *qi = Some(target);
-                                }
-                                dec = open_track_full(&shared, &path, queue_index, Some(&item), true);
-                                if dec.is_some() {
-                                    playing = true;
-                                    seg_anchor = Some(0);
-                                    shared.status.store(STATUS_PLAYING, Ordering::SeqCst);
-                                    let _ =
-                                        resolve_planned(&shared, &queue, queue_index, &mut planned);
-                                }
-                            }
+                        // 整队列都失效：停下并说清楚怎么办
+                        pending_block = None;
+                        drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
+                        dec = None;
+                        playing = false;
+                        seg_anchor = None;
+                        if let Ok(mut t) = shared.track.lock() {
+                            *t = None;
                         }
+                        shared.status.store(STATUS_STOPPED, Ordering::SeqCst);
+                        set_error(
+                            &shared,
+                            Some("队列中没有可播放的曲目（文件失效且库内未找到）".into()),
+                        );
                     }
                     shared.switch_seq.fetch_add(1, Ordering::SeqCst);
+                }
+                Cmd::RewritePath { old, new } => {
+                    // 归档整理改名：本地队列旧路径就地改写（shared 已由命令侧改写）；
+                    // 预取缓存按路径对曲，一并作废
+                    let eq = |p: &str| p.eq_ignore_ascii_case(&old);
+                    for item in queue.iter_mut() {
+                        if eq(&item.path) {
+                            item.path = new.clone();
+                            item.missing = false;
+                        }
+                    }
+                    drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
                 }
                 Cmd::Stop => {
                     dec = None;
@@ -1775,47 +1977,54 @@ fn decode_loop(
                             // 用 resolve_planned（开播时锁定）保证与预取同一首，不重复抽随机
                             let target =
                                 resolve_planned(&shared, &queue, queue_index, &mut planned);
-                            if let Some(target) = target {
-                                if let Some(item) = queue.get(target).cloned() {
-                                    let path = PathBuf::from(&item.path);
-                                    pending_block = None;
-                                    queue_index = Some(target);
-                                    if let Ok(mut qi) = shared.queue_index.lock() {
-                                        *qi = Some(target);
-                                    }
-                                    // 优先吃预取：免 open_decoder，衔接零空档
-                                    let pre = prefetched.take().filter(|p| {
-                                        p.index == target && p.path == path
-                                    });
-                                    dec = match pre {
-                                        Some(p) => {
-                                            Some(activate_decoder(
-                                                &shared,
-                                                &path,
-                                                queue_index,
-                                                Some(&item),
-                                                p.dec,
-                                                false,
-                                            ))
-                                        }
-                                        None => open_track_full(
-                                            &shared, &path, queue_index, Some(&item), false,
-                                        ),
-                                    };
-                                    advanced = dec.is_some();
-                                    if advanced {
-                                        seg_anchor = Some(0);
-                                        // 旧 planned 指向刚切到的这首，先作废再锁再下一曲
-                                        //（否则 resolve_planned 命中自己，下一首又播同一首）
-                                        planned = None;
-                                        prefetch_tried = None;
-                                        let _ = resolve_planned(
+                            // 连播目标失效也先自愈，找不回标失效跳过（别让一首死曲停住整队列）。
+                            // 列表循环关（非随机）只顺延到队尾即停，不能借失效跳回队首
+                            let wrap =
+                                shared.shuffle() || shared.repeat() == RepeatMode::All;
+                            if let Some((target, item, skipped)) =
+                                target.and_then(|i| find_playable(&shared, &mut queue, i, 1, wrap))
+                            {
+                                let path = PathBuf::from(&item.path);
+                                pending_block = None;
+                                queue_index = Some(target);
+                                if let Ok(mut qi) = shared.queue_index.lock() {
+                                    *qi = Some(target);
+                                }
+                                // 优先吃预取：免 open_decoder，衔接零空档
+                                let pre = prefetched.take().filter(|p| {
+                                    p.index == target && p.path == path
+                                });
+                                dec = match pre {
+                                    Some(p) => {
+                                        Some(activate_decoder(
                                             &shared,
-                                            &queue,
+                                            &path,
                                             queue_index,
-                                            &mut planned,
-                                        );
+                                            Some(&item),
+                                            p.dec,
+                                            false,
+                                        ))
                                     }
+                                    None => open_track_full(
+                                        &shared, &path, queue_index, Some(&item), false,
+                                    ),
+                                };
+                                advanced = dec.is_some();
+                                if advanced {
+                                    seg_anchor = Some(0);
+                                    // 旧 planned 指向刚切到的这首，先作废再锁再下一曲
+                                    //（否则 resolve_planned 命中自己，下一首又播同一首）
+                                    planned = None;
+                                    prefetch_tried = None;
+                                    let _ = resolve_planned(
+                                        &shared,
+                                        &queue,
+                                        queue_index,
+                                        &mut planned,
+                                    );
+                                }
+                                if skipped > 0 && advanced {
+                                    set_error(&shared, Some(skipped_message(skipped)));
                                 }
                             }
                         }
@@ -1878,6 +2087,66 @@ mod tests {
             }
         }
         v
+    }
+
+    /// 失效条目「自愈 / 标失效跳过」：归档改名后能找回新路径就改写队列继续播，
+    /// 找不回则标 missing 顺延到下一首；全失效返回 None（调用方停下并提示）。
+    #[test]
+    fn find_playable_heals_or_skips_missing() {
+        let dir = std::env::temp_dir().join(format!("axmusic-heal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let moved_new = dir.join("archived").join("周杰伦 - 晴天.flac");
+        std::fs::create_dir_all(moved_new.parent().unwrap()).unwrap();
+        std::fs::write(&moved_new, b"x").unwrap();
+        let good = dir.join("good.flac");
+        std::fs::write(&good, b"x").unwrap();
+        let dead = dir.join("dead.flac");
+
+        let shared = Arc::new(Shared::new());
+        let healed = moved_new.to_string_lossy().to_string();
+        *shared.healer.lock().unwrap() = Some(Arc::new(move |item: &QueueItem| {
+            (item.title == "晴天").then(|| healed.clone())
+        }));
+
+        let item = |path: &Path, title: &str| QueueItem {
+            path: path.to_string_lossy().to_string(),
+            title: title.into(),
+            duration_ms: 1000,
+            artist: "周杰伦".into(),
+            missing: false,
+        };
+        let mut queue = vec![
+            item(&dir.join("old.flac"), "晴天"), // 失效但库内能找回
+            item(&dead, "丢了"),                // 失效找不回
+            item(&good, "好的"),
+        ];
+
+        // 自愈：起点失效但能找回 → 就地改写路径继续播
+        let (idx, got, skipped) = find_playable(&shared, &mut queue, 0, 1, true).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(got.path, moved_new.to_string_lossy());
+        assert_eq!(skipped, 0);
+        assert!(!queue[0].missing);
+
+        // 跳过：起点找不回 → 标失效顺延到下一首可播的
+        let (idx, _, skipped) = find_playable(&shared, &mut queue, 1, 1, true).unwrap();
+        assert_eq!(idx, 2);
+        assert_eq!(skipped, 1);
+        assert!(queue[1].missing, "找不回的条目应标失效");
+
+        // 全失效 → None
+        let mut all_dead = vec![item(&dead, "a"), item(&dir.join("gone.flac"), "b")];
+        assert!(find_playable(&shared, &mut all_dead, 0, 1, true).is_none());
+        assert!(all_dead.iter().all(|x| x.missing));
+
+        // 不回绕：列表循环关的自动连播到队尾即停，不能借失效跳回队首
+        let mut tail_dead = vec![item(&good, "好的"), item(&dead, "尾")];
+        assert!(find_playable(&shared, &mut tail_dead, 1, 1, false).is_none());
+        let (idx, _, _) = find_playable(&shared, &mut tail_dead, 1, 1, true).unwrap();
+        assert_eq!(idx, 0, "回绕时才跳回队首");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// AIFF 假支持回归：能 probe、能解码、帧数与能量对得上（0.6 起 aiff feature 生效）

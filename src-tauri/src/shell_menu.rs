@@ -137,11 +137,15 @@ pub fn queue_item_from_path(path: &Path) -> crate::player::QueueItem {
                 row.title
             },
             duration_ms: row.duration_ms.max(0) as u64,
+            artist: row.artist,
+            missing: false,
         },
         Err(_) => crate::player::QueueItem {
             path: path.to_string_lossy().to_string(),
             title: filename,
             duration_ms: 0,
+            artist: String::new(),
+            missing: false,
         },
     }
 }

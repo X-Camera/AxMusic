@@ -59,6 +59,10 @@ export interface QueueItem {
   path: string;
   title: string;
   duration_ms: number;
+  /** 歌手（失效条目库内重匹配的线索；旧数据可为空） */
+  artist: string;
+  /** 文件失效且库内未找回（播放时跳过，界面标「失效」） */
+  missing: boolean;
 }
 
 export interface PlayerSnapshot {
