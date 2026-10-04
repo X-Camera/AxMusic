@@ -1173,6 +1173,15 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// 解除曲目与 catalog 的关联（重新匹配不到时回到待刮削）。
+    pub fn unlink_track_catalog(&self, track_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET catalog_id = NULL WHERE id = ?1",
+            params![track_id],
+        )?;
+        Ok(())
+    }
+
     /// 更新同一发行下全部 catalog 行的封面引用（单独刮封面后调用）。
     /// 按 (source, release_mbid) 定位：各源 id 命名空间独立，可能撞值。
     pub fn set_catalog_cover(&self, source: &str, release_mbid: &str, cover_path: &str) -> Result<()> {

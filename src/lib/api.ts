@@ -186,6 +186,10 @@ export const api = {
   catalogMatchOne: (trackId: number) =>
     invoke<number | null>("catalog_match_one", { trackId }),
   catalogMatchAll: () => invoke<number>("catalog_match_all"),
+  /** 重新匹配：忽略当前关联按文件字段重找 catalog（MBID 优先）。
+   *  命中 → 改绑新条目返回其 id；匹配不到 → 解除关联返回 null */
+  catalogRematch: (trackId: number) =>
+    invoke<number | null>("catalog_rematch", { trackId }),
   isInLibrary: (path: string) => invoke<boolean>("is_in_library", { path }),
   /** 按绝对路径查库内曲目；无库/未入库返回 null */
   getTrackByPath: (path: string) =>

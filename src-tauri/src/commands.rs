@@ -2971,6 +2971,34 @@ pub fn catalog_match_one(
     Ok(None)
 }
 
+/// 重新匹配：忽略当前关联，按文件字段（MBID 优先，再 title+artist+album / title+artist）
+/// 重新找本地 catalog。命中 → 改绑到新条目；匹配不到 → 解除关联（回到待刮削），
+/// 错误关联不再残留。匹配顺序与 find_catalog_fuzzy 一致。
+#[tauri::command]
+pub fn catalog_rematch(
+    state: State<'_, AppState>,
+    track_id: i64,
+) -> Result<Option<i64>, String> {
+    let guard = require_db(&state)?;
+    let db = db_ref(&guard)?;
+    let track = db
+        .get_track_by_id(track_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("曲目不存在")?;
+    match db.find_catalog_fuzzy(&track).map_err(|e| e.to_string())? {
+        Some(c) => {
+            db.link_track_catalog(track_id, c.id)
+                .map_err(|e| e.to_string())?;
+            Ok(Some(c.id))
+        }
+        None => {
+            db.unlink_track_catalog(track_id)
+                .map_err(|e| e.to_string())?;
+            Ok(None)
+        }
+    }
+}
+
 /// Batch field-match all unlinked tracks against local catalog.
 #[tauri::command]
 pub fn catalog_match_all(state: State<'_, AppState>) -> Result<usize, String> {

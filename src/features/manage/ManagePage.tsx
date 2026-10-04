@@ -426,9 +426,10 @@ export function ManagePage() {
                   <ComparePanel
                     key={`${compareId}-${compareVersion}`}
                     trackId={compareId}
-                    onWritten={() => {
+                    onWritten={(msg) => {
                       setCompareVersion((v) => v + 1);
                       void reloadTracks();
+                      if (msg) setToast(msg);
                     }}
                     onSearchLyrics={() => {
                       const t = tracks.find((x) => x.id === compareId);

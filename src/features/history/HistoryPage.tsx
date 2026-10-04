@@ -24,9 +24,9 @@ const HOUR_BAR_MAX_PX = 72;
 const HOUR_BAR_MIN_PX = 4;
 /** 常听歌曲 / 常听歌手条数 */
 const TOP_TRACKS = 10;
-const TOP_ARTISTS = 8;
+const TOP_ARTISTS = 10;
 /** 最近播放去重后条数 */
-const RECENT_LIMIT = 12;
+const RECENT_LIMIT = 20;
 /** 最近播放多取一些再按歌去重 */
 const RECENT_FETCH = 80;
 
@@ -278,15 +278,17 @@ export function HistoryPage() {
                 <div className="history-hours-bars">
                   {hourHist.map((n, h) => (
                     <div key={h} className="history-hour-col" title={`${h}:00 · ${n} 次`}>
-                      <div
-                        className="history-hour-bar"
-                        style={{
-                          height: `${Math.max(
-                            HOUR_BAR_MIN_PX,
-                            Math.round((n / maxHour) * HOUR_BAR_MAX_PX),
-                          )}px`,
-                        }}
-                      />
+                      {n > 0 && (
+                        <div
+                          className="history-hour-bar"
+                          style={{
+                            height: `${Math.max(
+                              HOUR_BAR_MIN_PX,
+                              Math.round((n / maxHour) * HOUR_BAR_MAX_PX),
+                            )}px`,
+                          }}
+                        />
+                      )}
                     </div>
                   ))}
                 </div>

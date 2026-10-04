@@ -93,10 +93,21 @@
 }
 
 .cmp-fields-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
   margin-bottom: 4px;
+}
+
+/* 重新匹配按钮：贴 label 行末尾 */
+.cmp-rematch {
+  margin-left: auto;
+  width: 20px;
+  height: 20px;
+  flex: none;
 }
 
 .cmp-match-hint {

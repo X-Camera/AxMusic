@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isNil, notNil } from "../../lib/nil";
 import { friendlyErr } from "../../lib/errors";
-import { FileInput, FolderCheck, ImagePlus, Loader2, Search, Gauge } from "lucide-react";
+import { FileInput, FolderCheck, ImagePlus, Loader2, RefreshCw, Search, Gauge } from "lucide-react";
 import { api } from "../../lib/api";
 import type {
   ArchiveStatus,
@@ -76,7 +76,8 @@ export function ComparePanel({
   onScrape,
 }: {
   trackId: number;
-  onWritten: () => void;
+  /** 写操作完成后刷新列表并重挂载本面板；可带提示文案（toast） */
+  onWritten: (message?: string) => void;
   /** 打开当前曲目的搜索歌词面板 */
   onSearchLyrics: () => void;
   /** 打开当前曲目的刮削向导 */
@@ -89,6 +90,7 @@ export function ComparePanel({
   const [writingField, setWritingField] = useState<string | null>(null);
   const [writingCover, setWritingCover] = useState(false);
   const [writingTags, setWritingTags] = useState(false);
+  const [rematching, setRematching] = useState(false);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [fileCover, setFileCover] = useState<string | null>(null);
   const [catalogCover, setCatalogCover] = useState<string | null>(null);
@@ -288,6 +290,29 @@ export function ComparePanel({
     }
   }, [trackId, dirtyFields, onWritten]);
 
+  /** 重新匹配 catalog：忽略当前关联按文件字段重找（MBID 优先）；命中改绑，未命中解除关联 */
+  const rematch = useCallback(async () => {
+    setRematching(true);
+    setError(null);
+    try {
+      const before = data?.track.catalog_id ?? null;
+      const id = await api.catalogRematch(trackId);
+      let msg: string;
+      if (id == null) {
+        msg = notNil(before) ? "未匹配到 catalog，已解除关联" : "未匹配到 catalog";
+      } else if (id === before) {
+        msg = "重新匹配结果不变";
+      } else {
+        msg = notNil(before) ? "已改绑到新的 catalog 记录" : "已匹配到 catalog";
+      }
+      onWritten(msg);
+    } catch (e) {
+      setError(friendlyErr(e));
+    } finally {
+      setRematching(false);
+    }
+  }, [trackId, data, onWritten]);
+
   const normalizeIssue = useCallback(
     async (kind: string) => {
       setNormalizing(kind);
@@ -449,6 +474,15 @@ export function ComparePanel({
             {matches.length > 1 && (
               <span className="tertiary cmp-match-hint"> · {matches.length} 条匹配，点选切换</span>
             )}
+            <button
+              className="icon-btn cmp-rematch"
+              title="按当前文件字段重新匹配 catalog（匹配不到会解除关联）"
+              aria-label="重新匹配"
+              disabled={writing || rematching}
+              onClick={() => void rematch()}
+            >
+              {rematching ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+            </button>
           </div>
           {matches.length > 1 && (
             <div className="cmp-match-list" role="listbox" aria-label="catalog 匹配候选">
