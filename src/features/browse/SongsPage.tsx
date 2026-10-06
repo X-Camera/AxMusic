@@ -7,7 +7,7 @@ import { api, formatTime, trackRowToAddItem, trackRowToQueueItem } from "../../l
 import { fieldHit } from "../../lib/textNorm";
 import type { PlaylistAddItem, TrackRow } from "../../lib/types";
 import { useToast } from "../../lib/useToast";
-import { useApp } from "../../state/useApp";
+import { playAllQueue, useApp } from "../../state/useApp";
 import { TopBar } from "../../components/TopBar";
 import { FavoriteHeart } from "../../components/FavoriteHeart";
 import { VirtualList, LIST_ROW_HEIGHT } from "../../components/VirtualList";
@@ -112,10 +112,10 @@ export function SongsPage() {
     void playQueue([trackRowToQueueItem(t)], 0);
   }
 
-  /** 播放全部：整页入队 */
+  /** 播放全部：整页入队（随机开启时首曲随机） */
   function playAll() {
     if (filtered.length === 0) return;
-    void playQueue(filtered.map(trackRowToQueueItem), 0);
+    void playAllQueue(filtered.map(trackRowToQueueItem));
   }
 
   function switchView(mode: ViewMode) {

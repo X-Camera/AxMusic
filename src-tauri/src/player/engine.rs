@@ -91,6 +91,8 @@ struct Shared {
     queue: Mutex<Vec<QueueItem>>,
     queue_index: Mutex<Option<usize>>,
     error: Mutex<Option<String>>,
+    /// 洗牌播放序（随机模式的播放顺序；顺序模式闲置）
+    shuf: Mutex<ShuffleOrder>,
     /// 队列失效条目兜底找回（可缺：无库时找不回就跳过）
     healer: Mutex<Option<QueueHealer>>,
 }
@@ -123,6 +125,7 @@ impl Shared {
             queue: Mutex::new(Vec::new()),
             queue_index: Mutex::new(None),
             error: Mutex::new(None),
+            shuf: Mutex::new(ShuffleOrder::new()),
             healer: Mutex::new(None),
         }
     }
@@ -454,6 +457,10 @@ impl SymphoniaPlayer {
         let raw = self.shared.play_mode_raw();
         let next = if on { raw | 1 } else { raw & !1 };
         self.shared.play_mode.store(next, Ordering::SeqCst);
+        // 开/关随机都作废旧洗牌序：下次从当前曲领头重建（开）或直接闲置（关）
+        if let Ok(mut s) = self.shared.shuf.lock() {
+            s.invalidate();
+        }
     }
 
     pub fn set_repeat(&mut self, mode: RepeatMode) {
@@ -1100,7 +1107,7 @@ struct Prefetched {
     dec: DecoderState,
 }
 
-/// 自动连播目标（与 EOF 路径同一套规则）：单曲循环重播；随机续抽；顺序看列表循环/播完停
+/// 自动连播目标（与 EOF 路径同一套规则）：单曲循环重播；随机沿洗牌序续播（序尾按列表循环重洗/停）；顺序看列表循环/播完停
 fn auto_target(
     shared: &Shared,
     queue: &[QueueItem],
@@ -1113,7 +1120,8 @@ fn auto_target(
         return queue_index.or(Some(0));
     }
     if shared.shuffle() {
-        return shuffle_pick(queue.len(), queue_index);
+        let wrap = shared.repeat() == RepeatMode::All;
+        return with_shuf(shared, |s| s.next_after(queue.len(), queue_index, wrap));
     }
     queue_index.and_then(|i| {
         if i + 1 < queue.len() {
@@ -1462,27 +1470,167 @@ fn fill_block(dec: &mut DecoderState2, out_rate: u32) -> Option<Vec<f32>> {
     Some(block)
 }
 
-/// 轻量伪随机（无外部依赖）：时间 + 当前下标混合
-fn shuffle_pick(len: usize, current: Option<usize>) -> Option<usize> {
-    if len == 0 {
-        return None;
+/// 洗牌播放序（业界惯例）：队列下标的一轮无放回排列。
+/// 「下一首」沿序前进——一轮内每首恰好播一次，不重不漏；
+/// 走到序尾：列表循环开 → 重洗一轮（新序首首不接上一首），关 → 停。
+/// 「上一首」优先走 history（真实收听顺序，跨重洗可回退），其次序内回退一格。
+struct ShuffleOrder {
+    order: Vec<usize>,
+    /// 当前曲在 order 中的槽位（每次使用先按当前曲重同步，自愈错位）
+    pos: usize,
+    /// xorshift64* 随机源状态（持久推进，避免旧实现「时间做种子」同刻抽同值）
+    seed: u64,
+}
+
+impl ShuffleOrder {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        Self {
+            order: Vec::new(),
+            pos: 0,
+            seed: (nanos ^ 0x2545_F491_4F6C_DD1D) | 1,
+        }
     }
-    if len == 1 {
-        return Some(0);
+
+    /// xorshift64*
+    fn rng_next(&mut self) -> u64 {
+        let mut x = self.seed;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.seed = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
-    let mut x = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15)
-        ^ (current.unwrap_or(0) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    let mut idx = (x as usize) % len;
-    if Some(idx) == current {
-        idx = (idx + 1) % len;
+
+    fn rand_below(&mut self, n: usize) -> usize {
+        if n <= 1 {
+            0
+        } else {
+            (self.rng_next() % n as u64) as usize
+        }
     }
-    Some(idx)
+
+    /// Fisher–Yates 洗牌 0..len
+    fn shuffled(&mut self, len: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..len).collect();
+        for i in (1..len).rev() {
+            let j = self.rand_below(i + 1);
+            v.swap(i, j);
+        }
+        v
+    }
+
+    /// 重建：current 置于序首（继续从这首听下去），其余均匀洗牌
+    fn rebuild_lead(&mut self, len: usize, current: Option<usize>) {
+        self.order = self.shuffled(len);
+        self.pos = 0;
+        if let Some(c) = current {
+            if let Some(p) = self.order.iter().position(|&i| i == c) {
+                self.order.swap(0, p);
+            }
+        }
+    }
+
+    /// 一轮走完重洗；尽量让新序第一首不是刚播完的那首
+    fn reshuffle(&mut self, len: usize, exclude_first: Option<usize>) {
+        self.order = self.shuffled(len);
+        self.pos = 0;
+        if let Some(c) = exclude_first {
+            if len > 1 && self.order.first() == Some(&c) {
+                let j = 1 + self.rand_below(len - 1);
+                self.order.swap(0, j);
+            }
+        }
+    }
+
+    /// 作废旧序（换队列/切随机后），下次使用时按当前曲领头重建
+    fn invalidate(&mut self) {
+        self.order.clear();
+        self.pos = 0;
+    }
+
+    /// 把 pos 同步到当前曲槽位；序失效/缺位则以当前曲领头重建。返回槽位
+    fn sync_pos(&mut self, len: usize, current: Option<usize>) -> usize {
+        if self.order.len() != len {
+            self.rebuild_lead(len, current);
+            return self.pos;
+        }
+        if let Some(c) = current {
+            match self.order.iter().position(|&i| i == c) {
+                Some(p) => self.pos = p,
+                None => {
+                    self.rebuild_lead(len, Some(c));
+                }
+            }
+        }
+        self.pos
+    }
+
+    /// 下一首（只看不消费，切换由当前曲移动体现）：
+    /// 序内下一槽；到序尾 wrap=真 → 重洗后取新序首，假 → None（播完停）
+    fn next_after(&mut self, len: usize, current: Option<usize>, wrap: bool) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let pos = self.sync_pos(len, current);
+        if current.is_none() {
+            return self.order.first().copied();
+        }
+        if pos + 1 < len {
+            self.order.get(pos + 1).copied()
+        } else if wrap {
+            self.reshuffle(len, current);
+            self.order.first().copied()
+        } else {
+            None
+        }
+    }
+
+    /// 上一首兜底（history 空时）：序内回退一格，到头回绕
+    fn prev_wrapped(&mut self, len: usize, current: Option<usize>) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let pos = self.sync_pos(len, current);
+        if current.is_none() {
+            return self.order.last().copied();
+        }
+        self.order.get((pos + len - 1) % len).copied()
+    }
+
+    /// 队列移除第 index 项：序内删除该下标，其后下标平移
+    fn on_remove(&mut self, index: usize) {
+        self.order.retain(|&i| i != index);
+        for i in self.order.iter_mut() {
+            if *i > index {
+                *i -= 1;
+            }
+        }
+    }
+
+    /// 队列追加到 new_len：新下标洗牌后接在序尾（本轮剩余的先听完）
+    fn on_extend(&mut self, old_len: usize, new_len: usize) {
+        if self.order.len() != old_len {
+            // 序已失效：交给下次使用时重建
+            self.order.clear();
+            return;
+        }
+        let mut added: Vec<usize> = (old_len..new_len).collect();
+        for i in (1..added.len()).rev() {
+            let j = self.rand_below(i + 1);
+            added.swap(i, j);
+        }
+        self.order.extend(added);
+    }
+}
+
+/// 洗牌序互斥访问（锁中毒恢复，与 set_error 同思路）
+fn with_shuf<T>(shared: &Shared, f: impl FnOnce(&mut ShuffleOrder) -> T) -> T {
+    let mut g = shared.shuf.lock().unwrap_or_else(|p| p.into_inner());
+    f(&mut *g)
 }
 
 fn decode_loop(
@@ -1525,6 +1673,8 @@ fn decode_loop(
                 Cmd::PlayQueue { items, start } => {
                     queue = items;
                     history.clear();
+                    // 换队列 = 新开一轮随机序（实际起点等 find_playable 定了再重建）
+                    with_shuf(&shared, |s| s.invalidate());
                     drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
                     pending_block = None;
                     // 目标失效先自愈（库内找回新路径），找不回则顺延到第一首可播的
@@ -1571,6 +1721,12 @@ fn decode_loop(
                 Cmd::Open { path, index } => {
                     pending_block = None;
                     drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
+                    if index.is_some() {
+                        // 跳到队列某项：洗牌序游标跟过去（不重洗，后续沿原序续播）
+                        with_shuf(&shared, |s| {
+                            s.sync_pos(queue.len(), index);
+                        });
+                    }
                     let item = index.and_then(|i| queue.get(i).cloned());
                     dec = open_track_full(&shared, &path, index, item.as_ref(), true);
                     seg_anchor = if dec.is_some() { Some(0) } else { None };
@@ -1593,7 +1749,12 @@ fn decode_loop(
                         let finished_list = dec.is_none()
                             && queue.len() > 1
                             && queue_index.map(|i| i + 1 >= queue.len()).unwrap_or(false);
-                        let idx = if finished_list {
+                        // 随机：停住后再点播放 = 新开一轮随机序（与顺序「从第一首再听」同义）
+                        let fresh_round =
+                            dec.is_none() && shared.shuffle() && queue.len() > 1;
+                        let idx = if fresh_round {
+                            with_shuf(&shared, |s| s.next_after(queue.len(), queue_index, true))
+                        } else if finished_list {
                             Some(0)
                         } else {
                             queue_index.filter(|i| *i < queue.len()).or(if queue.is_empty() {
@@ -1621,10 +1782,10 @@ fn decode_loop(
                             let path = PathBuf::from(&item.path);
                             pending_block = None;
                             drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
-                            if finished_list {
-                                queue_index = Some(0);
+                            if finished_list || fresh_round {
+                                queue_index = idx;
                                 if let Ok(mut qi) = shared.queue_index.lock() {
-                                    *qi = Some(0);
+                                    *qi = queue_index;
                                 }
                             }
                             dec = open_track_full(&shared, &path, idx, Some(&item), true);
@@ -1674,6 +1835,7 @@ fn decode_loop(
                     queue = items;
                     queue_index = Some(start);
                     history.clear();
+                    with_shuf(&shared, |s| s.invalidate());
                     drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
                     if let Ok(mut qi) = shared.queue_index.lock() {
                         *qi = Some(start);
@@ -1685,6 +1847,8 @@ fn decode_loop(
                 Cmd::RemoveAt { index } => {
                     if index < queue.len() {
                         queue.remove(index);
+                        // 洗牌序同步删项/平移下标（游标下次使用时按当前曲自愈）
+                        with_shuf(&shared, |s| s.on_remove(index));
                     }
                     queue_index = match queue_index {
                         Some(c) if c == index => {
@@ -1719,11 +1883,14 @@ fn decode_loop(
                     }
                 }
                 Cmd::ExtendQueue { items } => {
+                    let old_len = queue.len();
                     for item in items {
                         if !queue.iter().any(|x| x.path == item.path) {
                             queue.push(item);
                         }
                     }
+                    // 新曲洗牌后补进当前随机序尾（不打乱本轮剩余顺序）
+                    with_shuf(&shared, |s| s.on_extend(old_len, queue.len()));
                     // 追加可能改变「下一曲」：顺序回绕目标、随机抽取池、播完停→有下一首。
                     // 仅按越界判失效不够（回绕目标 0 永不越界）；追加低频，统一作废重估
                     drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
@@ -1739,6 +1906,8 @@ fn decode_loop(
                 } => {
                     queue = items;
                     history.clear();
+                    // 启动恢复也视为新一轮随机序
+                    with_shuf(&shared, |s| s.invalidate());
                     drop_prefetch(&mut prefetched, &mut planned, &mut prefetch_tried);
                     pending_block = None;
                     // 上次曲目可能已被归档/移动：先自愈找回新路径，找不回则顺延到第一首可播的
@@ -1787,11 +1956,11 @@ fn decode_loop(
                     }
                 }
                 Cmd::Next => {
-                    // 手动下一首：随机则抽下一首；顺序则下标 +1 末尾回绕（不受循环模式限制）
+                    // 手动下一首：随机则沿洗牌序前进一步（序尾重洗续播，不受循环模式限制）；顺序则下标 +1 末尾回绕
                     let first = if queue.is_empty() {
                         None
                     } else if shared.shuffle() {
-                        shuffle_pick(queue.len(), queue_index)
+                        with_shuf(&shared, |s| s.next_after(queue.len(), queue_index, true))
                     } else {
                         Some(match queue_index {
                             Some(i) => (i + 1) % queue.len(),
@@ -1854,9 +2023,10 @@ fn decode_loop(
                     } else if queue.is_empty() {
                         None
                     } else if shared.shuffle() {
-                        history
-                            .pop()
-                            .or_else(|| shuffle_pick(queue.len(), queue_index))
+                        // 上一首：history 回放真实收听顺序（含自动切歌、跨重洗），空了再序内回退
+                        history.pop().or_else(|| {
+                            with_shuf(&shared, |s| s.prev_wrapped(queue.len(), queue_index))
+                        })
                     } else {
                         Some(match queue_index {
                             Some(0) | None => queue.len() - 1,
@@ -1973,7 +2143,7 @@ fn decode_loop(
                         shared.track_ended.store(true, Ordering::SeqCst);
                         let mut advanced = false;
                         if !queue.is_empty() {
-                            // 自动切歌：单曲循环重播；随机续抽；顺序看列表循环/播完停。
+                            // 自动切歌：单曲循环重播；随机沿洗牌序续播；顺序看列表循环/播完停。
                             // 用 resolve_planned（开播时锁定）保证与预取同一首，不重复抽随机
                             let target =
                                 resolve_planned(&shared, &queue, queue_index, &mut planned);
@@ -1986,6 +2156,15 @@ fn decode_loop(
                             {
                                 let path = PathBuf::from(&item.path);
                                 pending_block = None;
+                                // 自动切歌也记 history：随机模式「上一首」要能一路回放
+                                if let Some(prev) = queue_index {
+                                    if prev != target {
+                                        history.push(prev);
+                                        if history.len() > 64 {
+                                            history.remove(0);
+                                        }
+                                    }
+                                }
                                 queue_index = Some(target);
                                 if let Ok(mut qi) = shared.queue_index.lock() {
                                     *qi = Some(target);
@@ -2087,6 +2266,66 @@ mod tests {
             }
         }
         v
+    }
+
+    /// 洗牌序一轮：从起点听下去每首恰好一次（不重不漏），到序尾（不 wrap）停
+    #[test]
+    fn shuffle_round_plays_each_exactly_once() {
+        let mut s = ShuffleOrder::new();
+        let len = 10;
+        s.sync_pos(len, Some(3));
+        let mut seen = vec![3usize];
+        let mut cur = Some(3usize);
+        while let Some(n) = s.next_after(len, cur, false) {
+            seen.push(n);
+            cur = Some(n);
+            assert!(seen.len() <= len, "不 wrap 不应走完后再来一轮");
+        }
+        assert_eq!(seen.len(), len);
+        let mut uniq = seen.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), len, "一轮内不应有重复");
+        assert_eq!(seen[0], 3, "起点应是点击的那首");
+    }
+
+    /// 序尾 wrap = 新开一轮且首首不接刚播完的那首
+    #[test]
+    fn round_end_reshuffles_without_immediate_repeat() {
+        let mut s = ShuffleOrder::new();
+        let len = 6;
+        s.sync_pos(len, Some(2));
+        let mut cur = Some(2usize);
+        for _ in 0..len - 1 {
+            cur = Some(s.next_after(len, cur, true).expect("序内应有下一首"));
+        }
+        let head = s.next_after(len, cur, true).expect("重洗后应有新起点");
+        assert_ne!(Some(head), cur, "新一轮第一首不应是刚播完的那首");
+    }
+
+    /// 队列增删后序仍是合法排列
+    #[test]
+    fn queue_edits_keep_shuffle_order_consistent() {
+        let mut s = ShuffleOrder::new();
+        s.sync_pos(4, Some(1));
+        s.on_remove(0);
+        let mut v = s.order.clone();
+        v.sort_unstable();
+        assert_eq!(v, vec![0, 1, 2], "删 0 后旧 1/2/3 平移成 0/1/2");
+        s.on_extend(3, 5);
+        let mut v = s.order.clone();
+        v.sort_unstable();
+        assert_eq!(v, vec![0, 1, 2, 3, 4], "追加 3/4 后覆盖 0..5");
+    }
+
+    /// 上一首沿序回退一格
+    #[test]
+    fn shuffle_prev_walks_order_backwards() {
+        let mut s = ShuffleOrder::new();
+        let len = 5;
+        s.sync_pos(len, Some(0));
+        let n1 = s.next_after(len, Some(0), false).expect("序内下一首");
+        assert_eq!(s.prev_wrapped(len, Some(n1)), Some(0));
     }
 
     /// 失效条目「自愈 / 标失效跳过」：归档改名后能找回新路径就改写队列继续播，

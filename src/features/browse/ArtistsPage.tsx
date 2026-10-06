@@ -6,7 +6,7 @@ import { api, formatTime, trackRowToAddItem, trackRowToQueueItem } from "../../l
 import { fieldHit } from "../../lib/textNorm";
 import type { AlbumCard, ArtistCard, PlaylistAddItem, TrackRow } from "../../lib/types";
 import { useToast } from "../../lib/useToast";
-import { useApp } from "../../state/useApp";
+import { playAllQueue, useApp } from "../../state/useApp";
 import { TopBar } from "../../components/TopBar";
 import { FavoriteHeart } from "../../components/FavoriteHeart";
 import { VirtualList, LIST_ROW_HEIGHT } from "../../components/VirtualList";
@@ -130,7 +130,7 @@ export function ArtistsPage() {
     e?.stopPropagation();
     const list = await loadTracks(a.name);
     if (list.length === 0) return;
-    await playQueue(list.map(trackRowToQueueItem), 0);
+    await playAllQueue(list.map(trackRowToQueueItem));
   }
 
   async function playAlbum(al: AlbumCard, e?: React.MouseEvent) {
@@ -139,7 +139,7 @@ export function ArtistsPage() {
       .getAlbumTracks(al.group_key)
       .catch(() => [] as TrackRow[]);
     if (list.length === 0) return;
-    await playQueue(list.map(trackRowToQueueItem), 0);
+    await playAllQueue(list.map(trackRowToQueueItem));
   }
 
   /** 点单曲：只播这一首，并替换当前播放队列 */

@@ -10,7 +10,7 @@ import { fieldHit } from "../../lib/textNorm";
 import type { ArchiveStatus, LibraryRoot, LibraryStats, PlaylistAddItem, ScanProgress, ScanResult, TrackRow, TrackSortField } from "../../lib/types";
 import { onLyricsSaved, openLyricsWindow } from "../../lib/lyricsWindow";
 import { promptText } from "../../lib/dialog";
-import { useApp } from "../../state/useApp";
+import { playAllQueue, useApp } from "../../state/useApp";
 import { TopBar } from "../../components/TopBar";
 import { TrackTable } from "./TrackTable";
 import { ComparePanel } from "./ComparePanel";
@@ -224,7 +224,7 @@ export function ManagePage() {
   async function onPlayAction() {
     if (actionTracks.length === 0) return;
     const items = actionTracks.map(trackRowToQueueItem);
-    await playQueue(items, 0);
+    await playAllQueue(items);
   }
 
   function onPlaylistAction() {

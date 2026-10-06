@@ -24,7 +24,7 @@ import {
 } from "../../lib/api";
 import type { FolderDir, FolderFile, PlaylistAddItem } from "../../lib/types";
 import { useToast } from "../../lib/useToast";
-import { useApp } from "../../state/useApp";
+import { playAllQueue, useApp } from "../../state/useApp";
 import { TopBar } from "../../components/TopBar";
 import { VirtualList, LIST_ROW_HEIGHT } from "../../components/VirtualList";
 import { PlaylistPicker } from "../playlists/PlaylistPicker";
@@ -429,7 +429,7 @@ export function FoldersPage() {
   function playAction() {
     const list = actionFiles;
     if (list.length === 0) return;
-    void playQueue(list.map(folderFileToQueueItem), 0);
+    void playAllQueue(list.map(folderFileToQueueItem));
   }
 
   function addPlaylist() {

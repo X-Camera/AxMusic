@@ -318,3 +318,25 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
 }));
+
+/**
+ * 播放全部：整列表替换队列起播。
+ * 随机开启时首曲随机挑一首（否则总是第一首，像随机没生效）；未开启仍从第一首按序播。
+ * 点单曲 / 点队列行等「指定某首起播」的入口请走 playQueue(items, index)，不受此影响。
+ */
+export async function playAllQueue(items: QueueItem[]): Promise<void> {
+  if (items.length === 0) return;
+  const st = useApp.getState();
+  // 冷启动快照未就绪时兜底问一次引擎，避免 shuffle 状态缺失导致又总是第一首
+  let shuffleOn = !!st.player?.shuffle;
+  if (!st.player) {
+    try {
+      shuffleOn = (await api.getPlayerState()).shuffle;
+    } catch {
+      /* 查询失败按未随机处理 */
+    }
+  }
+  const start =
+    shuffleOn && items.length > 1 ? Math.floor(Math.random() * items.length) : 0;
+  await st.playQueue(items, start);
+}

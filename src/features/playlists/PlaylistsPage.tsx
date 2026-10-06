@@ -5,7 +5,7 @@ import { api, entryToQueueItem, formatTime } from "../../lib/api";
 import type { PlaylistDetail, PlaylistSummary } from "../../lib/types";
 import { confirmText, promptText } from "../../lib/dialog";
 import { friendlyErr } from "../../lib/errors";
-import { useApp } from "../../state/useApp";
+import { playAllQueue, useApp } from "../../state/useApp";
 import { useFavorites } from "../../state/useFavorites";
 import { TopBar } from "../../components/TopBar";
 import { FavoriteHeart } from "../../components/FavoriteHeart";
@@ -131,7 +131,7 @@ export function PlaylistsPage() {
     if (!detail) return;
     const alive = detail.entries.filter((e) => e.exists);
     if (alive.length === 0) return;
-    void playQueue(alive.map(entryToQueueItem), 0);
+    void playAllQueue(alive.map(entryToQueueItem));
   }
 
   /** 点单曲：只播这一首，并替换当前播放队列 */

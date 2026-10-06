@@ -3,6 +3,7 @@ import {
   Maximize2,
   Pause,
   Play,
+  Search,
   SkipBack,
   SkipForward,
   X,
@@ -18,6 +19,7 @@ import {
   createPlayClock,
 } from "../lib/playClock";
 import { exitMiniMode } from "../lib/miniMode";
+import { onLyricsSaved, openLyricsWindow } from "../lib/lyricsWindow";
 import { useApp } from "../state/useApp";
 import { BrandMark } from "./BrandMark";
 import { findLrcIndex, pickLyrics } from "../features/player/lrc";
@@ -118,6 +120,44 @@ export function MiniMode() {
     return pickLyrics(lyricInfo.embedded, lyricInfo.sidecar, "sidecar");
   }, [lyricInfo]);
 
+  /** 无歌词（既无同步也无纯文本，与主界面「无歌词」同口径）→ 歌词位显示搜索入口 */
+  const noLyrics =
+    !!path &&
+    lyricState.path === path &&
+    lyrics.lines.length === 0 &&
+    lyrics.plain.length === 0;
+
+  /** 打开独立「搜索歌词」子窗口（迷你模式免回主界面） */
+  async function openLyricsSearch() {
+    if (!path) return;
+    const filename = path.split(/[\\/]/).pop() || path;
+    const title = track?.title || filename;
+    let id = 0;
+    let artist = "";
+    try {
+      const row = await api.getTrackByPath(path);
+      if (row) {
+        id = row.id;
+        artist = row.artist || row.album_artist || "";
+      }
+    } catch {
+      /* 无库 / 查询失败：按库外文件处理 */
+    }
+    await openLyricsWindow({ id, path, title, artist, filename });
+  }
+
+  // 搜索歌词子窗口保存后立刻刷新本卡
+  useEffect(() => {
+    if (!path) return;
+    return onLyricsSaved((t) => {
+      if (t.path && t.path !== path) return;
+      void api
+        .lyricsCurrent(null, path)
+        .then((info) => setLyricState({ path, info }))
+        .catch(() => undefined);
+    });
+  }, [path]);
+
   // 时钟锚点：拖动中跟 seekMs，播放中由 rAF 外推
   useEffect(() => {
     const force = path !== lastPathRef.current;
@@ -185,7 +225,7 @@ export function MiniMode() {
     };
     raf = requestAnimationFrame(paint);
     return () => cancelAnimationFrame(raf);
-  }, [duration, lyrics, track?.title]);
+  }, [duration, lyrics, track?.title, noLyrics]);
 
   function onSeekInput(ms: number) {
     seekingRef.current = true;
@@ -244,12 +284,24 @@ export function MiniMode() {
 
         <div className="mm-right">
           <div className="mm-top-row">
-            <div
-              ref={lyricLineRef}
-              className="mm-lyric"
-              data-state="off"
-              title="当前歌词"
-            />
+            {noLyrics ? (
+              <button
+                className="mm-lyric-search"
+                title="搜索歌词"
+                aria-label="搜索歌词"
+                onClick={() => void openLyricsSearch()}
+              >
+                <Search size={11} />
+                <span>歌词</span>
+              </button>
+            ) : (
+              <div
+                ref={lyricLineRef}
+                className="mm-lyric"
+                data-state="off"
+                title="当前歌词"
+              />
+            )}
             <div className="mm-actions">
               <button
                 className="mm-icon"

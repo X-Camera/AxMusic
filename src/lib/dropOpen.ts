@@ -2,7 +2,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { api, folderFileToQueueItem } from "./api";
 import type { QueueItem } from "./types";
-import { useApp } from "../state/useApp";
+import { playAllQueue, useApp } from "../state/useApp";
 
 /** 与 QueuePanel 的 data-drop-zone 共享；改名必须两侧同步 */
 export const QUEUE_DROP_ZONE = "queue";
@@ -47,11 +47,10 @@ async function resolveDropItems(paths: string[]): Promise<QueueItem[]> {
 /** 执行拖放：替换播放 或 追加队列 */
 async function applyDrop(items: QueueItem[], action: DropAction): Promise<void> {
   if (items.length === 0) return;
-  const { playQueue, enqueue } = useApp.getState();
   if (action === "enqueue") {
-    await enqueue(items);
+    await useApp.getState().enqueue(items);
   } else {
-    await playQueue(items, 0);
+    await playAllQueue(items);
   }
 }
 

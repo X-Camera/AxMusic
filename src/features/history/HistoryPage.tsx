@@ -6,7 +6,7 @@ import { Clock3, Headphones, ListMusic, Music2, Play, RefreshCw, UserRound } fro
 import { TopBar } from "../../components/TopBar";
 import { api } from "../../lib/api";
 import type { ListenEvent, ListenSummary, QueueItem, TopListenItem } from "../../lib/types";
-import { useApp } from "../../state/useApp";
+import { playAllQueue, useApp } from "../../state/useApp";
 import { AlbumCover } from "../browse/AlbumCover";
 import "./History.css";
 
@@ -188,7 +188,7 @@ export function HistoryPage() {
 
   function playAll(items: QueueItem[]) {
     if (items.length === 0) return;
-    void playQueue(items, 0);
+    void playAllQueue(items);
   }
 
   return (
