@@ -300,6 +300,14 @@
   font-size: 12px;
 }
 
+/* 繁体提示标记（可选建议，不影响规范判定） */
+.cmp-archive-trad {
+  margin-left: 8px;
+  color: var(--warning);
+  font-weight: 600;
+  font-size: 12px;
+}
+
 .cmp-archive-issues {
   list-style: none;
   margin: 0;
@@ -326,6 +334,15 @@
 
 .cmp-archive-issue.optional .cmp-archive-msg {
   color: var(--text-secondary);
+}
+
+/* 繁体提示：可选建议，但用警告色示意可一键替换 */
+.cmp-archive-issue.trad {
+  background: var(--warning-soft);
+}
+
+.cmp-archive-issue.trad .cmp-archive-msg {
+  color: var(--warning);
 }
 
 .cmp-archive-issue-row {

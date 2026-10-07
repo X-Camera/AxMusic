@@ -5,6 +5,7 @@ import { Clock3, Headphones, ListMusic, Music2, Play, RefreshCw, UserRound } fro
 
 import { TopBar } from "../../components/TopBar";
 import { api } from "../../lib/api";
+import { matchKey } from "../../lib/textNorm";
 import type { ListenEvent, ListenSummary, QueueItem, TopListenItem } from "../../lib/types";
 import { playAllQueue, useApp } from "../../state/useApp";
 import { AlbumCover } from "../browse/AlbumCover";
@@ -98,12 +99,12 @@ function listenToQueueItem(e: ListenEvent): QueueItem {
   };
 }
 
-/** 同一首歌只留最近一次（path 优先，空 path 退 title|artist） */
+/** 同一首歌只留最近一次（path 优先，空 path 退 title|artist，简繁等价） */
 function dedupeRecent(list: ListenEvent[]): ListenEvent[] {
   const seen = new Set<string>();
   const out: ListenEvent[] = [];
   for (const e of list) {
-    const key = e.path || `${e.title}|${e.artist}`.toLowerCase();
+    const key = e.path || matchKey(`${e.title}|${e.artist}`);
     if (!key || seen.has(key)) continue;
     seen.add(key);
     out.push(e);

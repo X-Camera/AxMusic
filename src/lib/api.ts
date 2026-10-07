@@ -253,7 +253,7 @@ export const api = {
     }),
   archiveNormalize: (trackId: number) =>
     invoke<string>("archive_normalize", { trackId }),
-  /** 只修一条归档意见：song_location | song_name | lyrics_location | lyrics_name */
+  /** 只修一条归档意见：song_location | song_name | song_strip_version | lyrics_location | lyrics_name | trad_chars（替换为简体） */
   archiveNormalizeIssue: (trackId: number, kind: string) =>
     invoke<string>("archive_normalize_issue", { trackId, kind }),
   /** 库根杂项扫描（白名单外直接子项） */

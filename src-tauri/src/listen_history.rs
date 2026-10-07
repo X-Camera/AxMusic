@@ -13,6 +13,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -113,7 +114,8 @@ pub struct TopListenItem {
     pub album: String,
     pub plays: i64,
     pub total_ms: i64,
-    /// 组内代表文件路径（可播 / 取封面；MAX 取值，文件可能已挪动）
+    /// 组内代表文件路径（可播 / 取封面）：优先组内仍存活的最近记录；
+    /// 全失效时保留快照路径，由上层用库内重匹配兜底
     pub path: String,
     /// 组内曲目时长代表值（入队用）
     pub track_duration_ms: i64,
@@ -133,8 +135,25 @@ pub struct ListenDb {
 }
 
 /// 同一首歌的聚合键：优先 recording MBID，否则 title|artist。
+/// 整键过 `ax_hans`：简繁差异视为同一首（与库内匹配口径一致）。
 fn identity_sql() -> &'static str {
-    "COALESCE(NULLIF(mb_recording_mbid, ''), lower(trim(title)) || '|' || lower(trim(artist)))"
+    "ax_hans(COALESCE(NULLIF(mb_recording_mbid, ''), lower(trim(title)) || '|' || lower(trim(artist))))"
+}
+
+/// SQLite 标量 `ax_hans(s)`：繁→简（聚合键简繁等价用；映射在 Rust 侧 [`crate::text_norm::to_hans`]）。
+fn norm_fn(ctx: &rusqlite::functions::Context<'_>) -> rusqlite::Result<String> {
+    let s: String = ctx.get(0)?;
+    Ok(crate::text_norm::to_hans(&s))
+}
+
+fn register_norm_fn(conn: &Connection) -> Result<()> {
+    conn.create_scalar_function(
+        "ax_hans",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        norm_fn,
+    )?;
+    Ok(())
 }
 
 impl ListenDb {
@@ -145,6 +164,7 @@ impl ListenDb {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_millis(3_000))?;
+        register_norm_fn(&conn)?;
         let db = Self { conn };
         db.migrate()?;
         Ok(db)
@@ -158,6 +178,7 @@ impl ListenDb {
     /// 启动失败兜底：纯内存库（本次会话仍可记，退出即丢）。
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        register_norm_fn(&conn)?;
         let db = Self { conn };
         db.migrate()?;
         Ok(db)
@@ -255,11 +276,12 @@ impl ListenDb {
 
     pub fn summary(&self, since_ms: Option<i64>) -> Result<ListenSummary> {
         // unique_albums 与 top("album") 同键（album_artist|album），避免两处口径不一致
+        // 去重计数过 ax_hans：简繁重复的歌手/曲目/专辑按一个计
         let sql = format!(
             "SELECT COUNT(*), COALESCE(SUM(play_ms),0),
                     COUNT(DISTINCT {id}),
-                    COUNT(DISTINCT lower(trim(artist))),
-                    COUNT(DISTINCT lower(trim(album_artist)) || '|' || lower(trim(album)))
+                    COUNT(DISTINCT ax_hans(lower(trim(artist)))),
+                    COUNT(DISTINCT ax_hans(lower(trim(album_artist))) || '|' || ax_hans(lower(trim(album))))
              FROM play_events WHERE 1=1 {yf}",
             id = identity_sql(),
             yf = Self::RANGE_SQL_1
@@ -278,7 +300,8 @@ impl ListenDb {
     }
 
     /// kind: `track` | `album` | `artist`（未知值报错，不静默当 track）。
-    /// 注意：title/artist/album 是组内 MAX() 代表值，仅作展示，不代表「最常听」那一首/专。
+    /// 分组键过 `ax_hans`：简繁重复的条目归为一条（与库内匹配口径一致）。
+    /// 注意：title/artist/album 是组内简体代表值（MAX(ax_hans(...))），仅作展示。
     pub fn top(
         &self,
         kind: &str,
@@ -289,17 +312,17 @@ impl ListenDb {
         let yf = Self::RANGE_SQL_2;
         let id = identity_sql();
         let key_expr = match kind {
-            "artist" => "lower(trim(artist))",
-            "album" => "lower(trim(album_artist)) || '|' || lower(trim(album))",
+            "artist" => "ax_hans(lower(trim(artist)))",
+            "album" => "ax_hans(lower(trim(album_artist))) || '|' || ax_hans(lower(trim(album)))",
             "track" => id,
             other => anyhow::bail!("未知 kind: {other}（应为 track | album | artist）"),
         };
         // 常听榜按听歌时长排序（用户口径），次数作次序
         let sql = format!(
             "SELECT {key_expr} AS k,
-                    MAX(title) AS title,
-                    MAX(artist) AS artist,
-                    MAX(album) AS album,
+                    MAX(ax_hans(title)) AS title,
+                    MAX(ax_hans(artist)) AS artist,
+                    MAX(ax_hans(album)) AS album,
                     COUNT(*) AS plays,
                     COALESCE(SUM(play_ms),0) AS total_ms,
                     COALESCE(MAX(path), '') AS path,
@@ -313,7 +336,7 @@ impl ListenDb {
             yf = yf,
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(params![limit, since_ms], |r| {
                 Ok(TopListenItem {
                     key: r.get::<_, String>(0)?,
@@ -327,7 +350,42 @@ impl ListenDb {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        // 代表路径优先取组内仍存活的文件：文件被改名/挪动后快照里的旧路径失效，
+        // 卡片封面（按 path 提内嵌封面）和直接受益都会扑空
+        for item in rows.iter_mut() {
+            if item.path.is_empty() || Path::new(&item.path).is_file() {
+                continue;
+            }
+            if let Some(live) = self.live_rep_path(key_expr, &item.key, since_ms)? {
+                item.path = live;
+            }
+        }
         Ok(rows)
+    }
+
+    /// 组内仍存活的代表路径（最近记录优先）；组内路径全失效返回 None（保留原值）。
+    fn live_rep_path(
+        &self,
+        key_expr: &str,
+        key: &str,
+        since_ms: Option<i64>,
+    ) -> Result<Option<String>> {
+        let sql = format!(
+            "SELECT path FROM play_events
+             WHERE {key_expr} = ?1 {yf}
+             ORDER BY started_at DESC, id DESC",
+            key_expr = key_expr,
+            yf = Self::RANGE_SQL_2
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![key, since_ms])?;
+        while let Some(row) = rows.next()? {
+            let p: String = row.get(0)?;
+            if !p.is_empty() && Path::new(&p).is_file() {
+                return Ok(Some(p));
+            }
+        }
+        Ok(None)
     }
 
     pub fn recent(&self, limit: i64, since_ms: Option<i64>) -> Result<Vec<ListenEvent>> {
@@ -409,6 +467,44 @@ impl ListenDb {
             tx.commit()?;
         }
         Ok((added, skipped))
+    }
+
+    /// 元数据快照繁→简（曲名/歌手/专辑/专辑艺人），把简繁重复的统计条目合并到简体名下。
+    /// path/年份/MBID 不动；幂等，无繁体时零改写。返回改写行数。
+    pub fn simplify_meta(&self) -> Result<i64> {
+        let rows: Vec<(i64, String, String, String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, title, artist, album, album_artist FROM play_events")?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let mut updated = 0i64;
+        for (id, title, artist, album, album_artist) in rows {
+            let n_title = crate::text_norm::to_hans(&title);
+            let n_artist = crate::text_norm::to_hans(&artist);
+            let n_album = crate::text_norm::to_hans(&album);
+            let n_album_artist = crate::text_norm::to_hans(&album_artist);
+            if n_title == title
+                && n_artist == artist
+                && n_album == album
+                && n_album_artist == album_artist
+            {
+                continue;
+            }
+            tx.execute(
+                "UPDATE play_events
+                 SET title = ?2, artist = ?3, album = ?4, album_artist = ?5
+                 WHERE id = ?1",
+                params![id, n_title, n_artist, n_album, n_album_artist],
+            )?;
+            updated += 1;
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// 从只读源库读出全部听歌事件（导入预览/执行共用）。
@@ -495,7 +591,10 @@ impl ListenHub {
         let app_path = crate::paths::ensure_data_root().join(crate::paths::LISTEN_DB_FILE_NAME);
         let app = ListenDb::open(&app_path)?;
         let library = Self::open_library(library_root)?;
-        Ok(Self { app, library })
+        let hub = Self { app, library };
+        // 自动合并简繁重复记录（幂等；失败不阻塞启动）
+        hub.simplify_meta_all();
+        Ok(hub)
     }
 
     /// 启动失败兜底：两边都是内存空库（本次会话仍可记，退出即丢）。
@@ -524,7 +623,17 @@ impl ListenHub {
     /// 初始化/切换库；不迁移已有数据（展示侧汇总两边）。
     pub fn set_library(&mut self, library_root: Option<&Path>) -> Result<()> {
         self.library = Self::open_library(library_root)?;
+        // 自动合并简繁重复记录（幂等；失败不阻塞）
+        self.simplify_meta_all();
         Ok(())
+    }
+
+    /// 简繁重复记录自动合并：两库元数据快照繁→简（曲名/歌手/专辑/专辑艺人）。
+    /// 返回改写行数（失败的库计 0，不阻塞调用方）。
+    pub fn simplify_meta_all(&self) -> i64 {
+        self.stores()
+            .map(|db| db.simplify_meta().unwrap_or(0))
+            .sum()
     }
 
     fn stores(&self) -> impl Iterator<Item = &ListenDb> {
@@ -1003,5 +1112,126 @@ mod tests {
             .unwrap();
         assert_eq!(added2, 0);
         assert_eq!(skipped2, 4);
+    }
+
+    /// 简繁重复条目在统计口径里归为一条，展示用简体名
+    #[test]
+    fn top_merges_trad_and_simplified() {
+        let db = ListenDb::open_in_memory().unwrap();
+        let mut p1 = pending(30_000, 180_000);
+        p1.path = r"D:\a.flac".into();
+        p1.meta.title = "愛在西元前".into();
+        p1.meta.artist = "周杰倫".into();
+        db.insert_event(&p1, EndReason::Natural).unwrap();
+        let mut p2 = pending(40_000, 180_000);
+        p2.path = r"D:\b.flac".into();
+        p2.meta.title = "爱在西元前".into();
+        p2.meta.artist = "周杰伦".into();
+        db.insert_event(&p2, EndReason::Natural).unwrap();
+
+        let top = db.top("artist", 5, None).unwrap();
+        assert_eq!(top.len(), 1, "简繁应归为同一条: {top:?}");
+        assert_eq!(top[0].plays, 2);
+        assert_eq!(top[0].artist, "周杰伦", "展示用简体名");
+        assert_eq!(db.summary(None).unwrap().unique_artists, 1);
+
+        // 曲目榜同理（无 mbid 时按 title|artist 归组）
+        let tracks = db.top("track", 5, None).unwrap();
+        assert_eq!(tracks.len(), 1, "{tracks:?}");
+        assert_eq!(tracks[0].title, "爱在西元前");
+        assert_eq!(db.summary(None).unwrap().unique_tracks, 1);
+    }
+
+    /// 记录合并：快照繁→简，幂等
+    #[test]
+    fn simplify_meta_rewrites_trad_snapshots() {
+        let db = ListenDb::open_in_memory().unwrap();
+        let mut p = pending(30_000, 180_000);
+        p.path = r"D:\a.flac".into();
+        p.meta.title = "愛在西元前".into();
+        p.meta.artist = "周杰倫".into();
+        p.meta.album = "葉惠美".into();
+        p.meta.album_artist = "周杰倫".into();
+        db.insert_event(&p, EndReason::Natural).unwrap();
+        // 简体记录无需改写
+        let mut q = pending(60_000, 180_000);
+        q.path = r"D:\b.flac".into();
+        q.meta.title = "晴天".into();
+        q.meta.artist = "周杰伦".into();
+        db.insert_event(&q, EndReason::Natural).unwrap();
+
+        assert_eq!(db.simplify_meta().unwrap(), 1);
+        assert_eq!(db.simplify_meta().unwrap(), 0, "幂等：第二次零改写");
+
+        let rows = db.load_all().unwrap();
+        assert_eq!(rows.len(), 2);
+        let a = rows.iter().find(|e| e.path.contains("a.flac")).unwrap();
+        assert_eq!(a.title, "爱在西元前");
+        assert_eq!(a.artist, "周杰伦");
+        assert_eq!(a.album, "叶惠美");
+        assert_eq!(a.album_artist, "周杰伦");
+    }
+
+    /// 启动/切换库自动合并：两库快照都转简体
+    #[test]
+    fn hub_simplifies_both_stores() {
+        let app = ListenDb::open_in_memory().unwrap();
+        let lib = ListenDb::open_in_memory().unwrap();
+        let mut p = pending(30_000, 180_000);
+        p.path = r"D:\a.flac".into();
+        p.meta.title = "愛在西元前".into();
+        p.meta.artist = "周杰倫".into();
+        app.insert_event(&p, EndReason::Natural).unwrap();
+        let mut p2 = pending(30_000, 180_000);
+        p2.started_at_ms = 1_000;
+        p2.path = r"D:\a.flac".into();
+        p2.meta.title = "愛在西元前".into();
+        p2.meta.artist = "周杰倫".into();
+        lib.insert_event(&p2, EndReason::Natural).unwrap();
+
+        let hub = ListenHub::from_parts(app, Some(lib));
+        assert_eq!(hub.simplify_meta_all(), 2);
+        let top = hub.top("artist", 5, None).unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].artist, "周杰伦");
+        assert_eq!(top[0].plays, 2);
+    }
+
+    /// 代表路径优先取组内仍存活的文件（快照路径被改名/挪动失效时封面不丢）
+    #[test]
+    fn top_rep_path_prefers_existing_file() {
+        let dir = std::env::temp_dir().join(format!("axmusic-listen-rep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.flac");
+        std::fs::write(&live, b"x").unwrap();
+        // 不存在，且字典序更大（纯 MAX(path) 会选它）
+        let gone = dir.join("zz-gone.flac");
+
+        let db = ListenDb::open_in_memory().unwrap();
+        let mut old = pending(30_000, 180_000);
+        old.path = gone.to_string_lossy().into();
+        old.meta.artist = "周杰伦".into();
+        db.insert_event(&old, EndReason::Natural).unwrap();
+        let mut new = pending(40_000, 180_000);
+        new.path = live.to_string_lossy().into();
+        new.meta.artist = "周杰伦".into();
+        db.insert_event(&new, EndReason::Natural).unwrap();
+
+        let top = db.top("artist", 5, None).unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].path, live.to_string_lossy().to_string());
+
+        // 组内路径全失效：保留原值，由上层用库内重匹配兜底
+        let missing = dir.join("zz-missing.flac");
+        let db2 = ListenDb::open_in_memory().unwrap();
+        let mut p = pending(30_000, 180_000);
+        p.path = missing.to_string_lossy().into();
+        p.meta.artist = "周杰伦".into();
+        db2.insert_event(&p, EndReason::Natural).unwrap();
+        let top2 = db2.top("artist", 5, None).unwrap();
+        assert_eq!(top2[0].path, missing.to_string_lossy().to_string());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

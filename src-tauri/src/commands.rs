@@ -2029,7 +2029,8 @@ pub fn lyrics_current(
 // ── archive (归档状态) ──────────────────────────────────────────────
 
 /// 批量检查归档状态。返回 map: track_id → ArchiveStatus。
-/// **仅已关联 catalog 的曲目**做归档要求；未关联 check 结果恒为 ok。
+/// **归档要求仅已关联 catalog 的曲目**（未关联恒为 ok）；
+/// 繁体提示 `trad_chars` 与关联无关，所有曲目都查。
 #[tauri::command]
 pub fn archive_check_batch(
     state: State<'_, AppState>,
@@ -2120,7 +2121,8 @@ pub fn heal_queue_item(item: &QueueItem) -> Option<String> {
     Some(new_path)
 }
 
-/// 只修一条归档意见：kind = song_location | song_name | lyrics_location | lyrics_name。
+/// 只修一条归档意见：kind = song_location | song_name | song_strip_version | lyrics_location | lyrics_name | trad_chars。
+/// trad_chars = 标签字段写回简体 + 文件名/歌词名就地转简体。
 #[tauri::command]
 pub fn archive_normalize_issue(
     app: AppHandle,
@@ -3296,9 +3298,36 @@ pub fn listen_top(
     limit: Option<i64>,
     since: Option<i64>,
 ) -> Result<Vec<TopListenItem>, String> {
-    let db = state.listen.lock().map_err(|e| e.to_string())?;
-    db.top(&kind, limit.unwrap_or(20).clamp(1, 200), since)
-        .map_err(|e| e.to_string())
+    let mut items = {
+        // 先放 listen 锁再拿 db 锁（重匹配可能整表扫，勿持 listen 锁做）
+        let db = state.listen.lock().map_err(|e| e.to_string())?;
+        db.top(&kind, limit.unwrap_or(20).clamp(1, 200), since)
+            .map_err(|e| e.to_string())?
+    };
+    // 快照路径可能已失效（归档/改名）：卡片封面与播放都按路径取，
+    // 组内又没有存活路径时，用库内重匹配（简繁等价）找回当前路径兜底
+    let needs_heal = items
+        .iter()
+        .any(|it| !it.path.is_empty() && !Path::new(&it.path).is_file());
+    if needs_heal {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        if let Some(lib) = guard.as_ref() {
+            for it in items.iter_mut() {
+                if it.path.is_empty() || Path::new(&it.path).is_file() {
+                    continue;
+                }
+                if let Ok(Some(row)) = lib.find_track_for_playlist_rematch(
+                    &it.path,
+                    &it.artist,
+                    &it.title,
+                    it.track_duration_ms.max(0) as u64,
+                ) {
+                    it.path = row.path;
+                }
+            }
+        }
+    }
+    Ok(items)
 }
 
 /// 最近播放。

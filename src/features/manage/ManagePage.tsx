@@ -78,10 +78,10 @@ export function ManagePage() {
       setTracks(list);
       setStats(st);
       setError(null);
-      // 归档状态：仅已关联 catalog 的曲目有归档要求
-      const linkedIds = list.filter((t) => notNil(t.catalog_id)).map((t) => t.id);
-      if (linkedIds.length > 0) {
-        const map = await api.archiveCheckBatch(linkedIds).catch(() => null);
+      // 归档状态：全部曲目都查（繁体提示与关联无关；归档要求仍只对已关联曲目）
+      const ids = list.map((t) => t.id);
+      if (ids.length > 0) {
+        const map = await api.archiveCheckBatch(ids).catch(() => null);
         if (seq === tracksSeqRef.current) setArchiveMap(map);
       } else {
         setArchiveMap(null);

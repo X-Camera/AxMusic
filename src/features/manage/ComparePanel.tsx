@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isNil, notNil } from "../../lib/nil";
 import { friendlyErr } from "../../lib/errors";
-import { FileInput, FolderCheck, ImagePlus, Loader2, RefreshCw, Search, Gauge } from "lucide-react";
+import { FileInput, FolderCheck, ImagePlus, Languages, Loader2, RefreshCw, Search, Gauge } from "lucide-react";
 import { api } from "../../lib/api";
 import type {
   ArchiveStatus,
@@ -141,8 +141,8 @@ export function ComparePanel({
             const thumb = await api.trackCoverThumb(d.track.path).catch(() => null);
             if (!cancelled) setFileCover(thumb);
           }
-          // 归档状态：仅已关联 catalog 时有意义（未关联由 UI 提示先刮削）
-          if (notNil(d.track.catalog_id)) {
+          // 归档状态（含繁体提示）：全部曲目都查；位置/命名要求仅已关联 catalog 时有意义
+          {
             const map = await api.archiveCheckBatch([trackId]).catch(() => null);
             if (!cancelled && map && notNil(map[trackId])) setArchive(map[trackId]);
           }
@@ -227,6 +227,12 @@ export function ComparePanel({
       };
     }).filter((f) => f.value.trim() !== "" || f.field === "track_no");
   }, [activeCatalog, data]);
+
+  /** 繁体提示（文件名/字段含繁体字）；有则显示「替换为简体」按钮 */
+  const tradIssue = useMemo(
+    () => archive?.issues.find((i) => i.kind === "trad_chars") ?? null,
+    [archive],
+  );
 
   const writeField = useCallback(
     async (field: string) => {
@@ -548,31 +554,31 @@ export function ComparePanel({
           </div>
         </div>
       )}
-      {/* 归档状态：仅已关联 catalog；未关联提示先刮削 */}
-      {data && isNil(data.track.catalog_id) && (
-        <div className="cmp-archive">
-          <div className="cmp-fields-title">归档状态</div>
-          <div className="tertiary cmp-hint">先要刮削，关联 catalog 后再整理归档</div>
-        </div>
-      )}
-      {data && notNil(data.track.catalog_id) && archive && (
+      {/* 归档状态：位置/命名要求仅已关联 catalog（未关联提示先刮削）；繁体提示所有曲目都有 */}
+      {data && (
         <div className="cmp-archive">
           <div className="cmp-fields-title">
             归档状态
-            {archive.ok ? (
-              <span className="cmp-archive-ok">✓ 规范</span>
-            ) : (
-              <span className="cmp-archive-bad">
-                ? {archive.issues.filter((i) => !i.optional).length} 项不规范
-              </span>
-            )}
+            {notNil(data.track.catalog_id) &&
+              archive &&
+              (archive.ok ? (
+                <span className="cmp-archive-ok">✓ 规范</span>
+              ) : (
+                <span className="cmp-archive-bad">
+                  ? {archive.issues.filter((i) => !i.optional).length} 项不规范
+                </span>
+              ))}
+            {tradIssue && <span className="cmp-archive-trad">含繁体</span>}
           </div>
-          {archive.issues.length > 0 && (
+          {isNil(data.track.catalog_id) && (
+            <div className="tertiary cmp-hint">先要刮削，关联 catalog 后再整理归档</div>
+          )}
+          {archive && archive.issues.length > 0 && (
             <ul className="cmp-archive-issues">
               {archive.issues.map((issue, i) => (
                 <li
                   key={`${issue.kind}-${i}`}
-                  className={`cmp-archive-issue${issue.optional ? " optional" : ""}`}
+                  className={`cmp-archive-issue${issue.optional ? " optional" : ""}${issue.kind === "trad_chars" ? " trad" : ""}`}
                 >
                   <div className="cmp-archive-issue-row">
                     <span className="cmp-archive-msg">{issue.message}</span>
@@ -580,20 +586,28 @@ export function ComparePanel({
                       className="btn btn-sm"
                       disabled={writing}
                       title={
-                        issue.kind === "song_strip_version"
-                          ? "就地重命名为 歌手 - 歌名.ext，目录不动"
-                          : issue.kind.endsWith("location")
-                            ? "只挪位置，保留当前文件名"
-                            : "只改命名，留在当前目录"
+                        issue.kind === "trad_chars"
+                          ? "文件名与标签字段中的繁体字替换为简体（写入标签、就地改名，不挪目录）"
+                          : issue.kind === "song_strip_version"
+                            ? "就地重命名为 歌手 - 歌名.ext，目录不动"
+                            : issue.kind.endsWith("location")
+                              ? "只挪位置，保留当前文件名"
+                              : "只改命名，留在当前目录"
                       }
                       onClick={() => void normalizeIssue(issue.kind)}
                     >
                       {normalizing === issue.kind ? (
                         <Loader2 size={12} className="spin" />
+                      ) : issue.kind === "trad_chars" ? (
+                        <Languages size={12} />
                       ) : (
                         <FolderCheck size={12} />
                       )}
-                      {issue.kind === "song_strip_version" ? "去括号" : "整理"}
+                      {issue.kind === "trad_chars"
+                        ? "替换为简体"
+                        : issue.kind === "song_strip_version"
+                          ? "去括号"
+                          : "整理"}
                     </button>
                   </div>
                   {issue.current && (

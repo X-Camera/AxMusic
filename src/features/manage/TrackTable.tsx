@@ -211,7 +211,7 @@ export function TrackTable({
         <col style={{ width: 48 }} />
         <col style={{ width: 56 }} />
         <col style={{ width: 56 }} />
-        <col style={{ width: 56 }} />
+        <col style={{ width: 64 }} />
       </colgroup>
       <thead>
         <tr>
@@ -244,7 +244,7 @@ export function TrackTable({
             格式
           </SortTh>
           <th title="歌词：嵌=标签内，挂=外挂 .lrc（绿=有）">歌词</th>
-          <th title="归档状态（已关联 catalog 才检查；未关联显示 —）">归档</th>
+          <th title="归档状态：已关联 catalog 才检查规范；「繁」= 文件名/字段含繁体字符（选中后右栏可替换为简体）">归档</th>
         </tr>
       </thead>
       <tbody>
@@ -335,24 +335,45 @@ export function TrackTable({
                 </span>
               </td>
               <td>
-                {isNil(t.catalog_id) ? (
-                  <span className="cell-empty" title="先要刮削，关联后才检查归档">
-                    —
-                  </span>
-                ) : archiveMap && notNil(archiveMap[t.id]) ? (
-                  archiveMap[t.id].ok ? (
-                    <span className="cell-ok" title="归档规范">✓</span>
-                  ) : (
-                    <span
-                      className="cell-warn"
-                      title={archiveMap[t.id].issues.map((i) => i.message).join("\n")}
-                    >
-                      ?
-                    </span>
-                  )
-                ) : (
-                  <span className="cell-empty">…</span>
-                )}
+                {(() => {
+                  const arch = archiveMap?.[t.id];
+                  const trad = arch?.issues.some((i) => i.kind === "trad_chars") ?? false;
+                  const tradTip = "文件名/字段含繁体字符，选中后右栏「替换为简体」";
+                  if (isNil(t.catalog_id)) {
+                    // 未关联：不做归档要求，只提示繁体
+                    return trad ? (
+                      <span className="trad-mini" title={tradTip}>
+                        繁
+                      </span>
+                    ) : (
+                      <span className="cell-empty" title="先要刮削，关联后才检查归档">
+                        —
+                      </span>
+                    );
+                  }
+                  if (!arch) return <span className="cell-empty">…</span>;
+                  return (
+                    <>
+                      {trad && (
+                        <span className="trad-mini" title={tradTip}>
+                          繁
+                        </span>
+                      )}
+                      {arch.ok ? (
+                        <span className="cell-ok" title="归档规范">
+                          ✓
+                        </span>
+                      ) : (
+                        <span
+                          className="cell-warn"
+                          title={arch.issues.map((i) => i.message).join("\n")}
+                        >
+                          ?
+                        </span>
+                      )}
+                    </>
+                  );
+                })()}
               </td>
             </tr>
           );

@@ -28,7 +28,7 @@ reqwest = { version = "0.13", default-features = false, features = [
   "json",
   "rustls",
 ] }
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled", "functions"] }
 lofty = "0.25"
 symphonia = { version = "0.6.1", default-features = false, features = [
   "flac",

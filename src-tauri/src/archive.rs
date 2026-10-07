@@ -276,17 +276,113 @@ fn strip_version_suggestion(track: &TrackRow, current: &Path) -> Option<ArchiveI
     })
 }
 
-/// 检查单曲归档状态（歌曲文件 + 外挂歌词）。
-/// **仅已关联 catalog 的曲目**做归档要求；未关联不报（前端提示先刮削）。
+// ── 繁体检查/替换 ──────────────────────────────────────────────────
+
+/// 繁体检查/替换的标签字段：TrackRow 字段名 → 中文标签。
+const TRAD_FIELDS: [(&str, &str); 6] = [
+    ("title", "曲名"),
+    ("artist", "歌手"),
+    ("album", "专辑"),
+    ("album_artist", "专辑艺人"),
+    ("year", "年份"),
+    ("release_type", "专辑类型"),
+];
+
+fn track_field<'a>(track: &'a TrackRow, field: &str) -> &'a str {
+    match field {
+        "title" => &track.title,
+        "artist" => &track.artist,
+        "album" => &track.album,
+        "album_artist" => &track.album_artist,
+        "year" => &track.year,
+        "release_type" => &track.release_type,
+        _ => "",
+    }
+}
+
+/// 当前音频文件名（路径优先，缺省退回 tracks.filename）。
+fn current_filename(track: &TrackRow) -> String {
+    Path::new(&track.path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| track.filename.clone())
+}
+
+/// 一处繁体（中文标签、当前原文、简体结果）。
+type TradPart = (String, String, String);
+
+fn trad_part(label: &str, value: &str) -> Option<TradPart> {
+    let hans = crate::text_norm::to_hans(value);
+    if hans == value {
+        return None;
+    }
+    Some((
+        label.to_string(),
+        format!("{label}：{value}"),
+        format!("{label}：{hans}"),
+    ))
+}
+
+/// 繁体提示：文件名 + 文本字段含繁体/异体字时报一条（可选建议，不影响规范判定）。
+/// 与 catalog 关联无关，未关联曲目也查。
+fn traditional_issue(track: &TrackRow) -> Option<ArchiveIssue> {
+    let parts: Vec<TradPart> = std::iter::once(trad_part("文件名", &current_filename(track)))
+        .chain(
+            TRAD_FIELDS
+                .iter()
+                .map(|(field, label)| trad_part(label, track_field(track, field))),
+        )
+        .flatten()
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let labels: Vec<&str> = parts.iter().map(|(l, _, _)| l.as_str()).collect();
+    Some(ArchiveIssue {
+        kind: "trad_chars".into(),
+        message: format!("含繁体字符（{}）", labels.join("、")),
+        current: parts.iter().map(|(_, c, _)| c.clone()).collect::<Vec<_>>().join("；"),
+        expected: parts.iter().map(|(_, _, e)| e.clone()).collect::<Vec<_>>().join("；"),
+        optional: true,
+    })
+}
+
+/// 含繁体的非空标签字段 → 简体替换计划（写文件标签用）。
+fn trad_field_changes(track: &TrackRow) -> Vec<crate::scraper::FieldChange> {
+    TRAD_FIELDS
+        .iter()
+        .filter_map(|(field, _)| {
+            let cur = track_field(track, field);
+            let hans = crate::text_norm::to_hans(cur);
+            if cur.trim().is_empty() || hans == cur {
+                return None;
+            }
+            Some(crate::scraper::FieldChange {
+                field: (*field).into(),
+                old: cur.into(),
+                new: hans,
+            })
+        })
+        .collect()
+}
+
+/// 检查单曲归档状态（歌曲文件 + 外挂歌词 + 繁体提示）。
+/// **归档要求仅已关联 catalog 的曲目**；未关联不报位置/命名问题（前端提示先刮削）。
+/// 繁体提示（`trad_chars`）与关联无关，未关联也查。
 /// 歌词仅在有外挂歌词时查。
 pub fn check_track(library_root: &Path, track: &TrackRow) -> ArchiveStatus {
+    let mut issues = vec![];
+    // 繁体提示：文件名 + 文本字段，任意曲目都查
+    if let Some(issue) = traditional_issue(track) {
+        issues.push(issue);
+    }
     if track.catalog_id.is_none() {
         return ArchiveStatus {
-            ok: true,
-            issues: vec![],
+            ok: issues.iter().all(|i| i.optional),
+            issues,
         };
     }
-    let mut issues = vec![];
 
     // ── 歌曲文件 ──
     let expected = expected_song_path(library_root, track);
@@ -478,9 +574,10 @@ pub fn normalize_track(library_root: &Path, track: &TrackRow) -> Result<Normaliz
     })
 }
 
-/// 只修一条归档意见（kind: song_location | song_name | song_strip_version | lyrics_location | lyrics_name）。
+/// 只修一条归档意见（kind: song_location | song_name | song_strip_version | lyrics_location | lyrics_name | trad_chars）。
 /// 位置类：挪到目标目录、**保留当前文件名**；命名类：就地改成期望名；
-/// song_strip_version：就地改成无版本括号的期望名。
+/// song_strip_version：就地改成无版本括号的期望名；
+/// trad_chars：含繁体的标签字段写回简体，文件名/歌词名就地转简体（目录不动）。
 pub fn normalize_issue(
     library_root: &Path,
     track: &TrackRow,
@@ -577,6 +674,86 @@ pub fn normalize_issue(
                 },
                 song_path: None,
                 lrc_path: Some(dest.to_string_lossy().into()),
+            })
+        }
+        "trad_chars" => {
+            let src = PathBuf::from(&track.path);
+            if !src.is_file() {
+                return Err(anyhow!("歌曲文件不存在: {}", track.path));
+            }
+            // 1) 标签字段：含繁体的非空字段写回简体（只写有变化的字段）
+            let changes = trad_field_changes(track);
+
+            // 2) 目标名：文件名/歌词名就地转简体，目录不动
+            let dir = src
+                .parent()
+                .ok_or_else(|| anyhow!("无法解析当前目录"))?;
+            let name = src
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .ok_or_else(|| anyhow!("无法读取文件名"))?;
+            let new_name = crate::text_norm::to_hans(&name);
+            let rename_song = new_name != name;
+            let song_dest = dir.join(&new_name);
+
+            let lrc_before = find_current_lrc(library_root, track);
+            let lrc_dest: Option<PathBuf> = lrc_before.as_ref().and_then(|p| {
+                let n = p.file_name()?.to_string_lossy().to_string();
+                let nn = crate::text_norm::to_hans(&n);
+                if nn == n {
+                    None
+                } else {
+                    Some(p.parent()?.join(nn))
+                }
+            });
+
+            // 预检目标冲突，避免标签写完/改到一半失败
+            if rename_song && song_dest.exists() {
+                return Err(anyhow!(
+                    "目标已存在，请手动处理后重试: {}",
+                    song_dest.display()
+                ));
+            }
+            if let Some(dest) = &lrc_dest {
+                if dest.exists() {
+                    return Err(anyhow!(
+                        "歌词目标已存在，请手动处理后重试: {}",
+                        dest.display()
+                    ));
+                }
+            }
+
+            // 3) 写标签
+            if !changes.is_empty() {
+                crate::tagger::write_track(&src, &changes, None, "", "")
+                    .map_err(|e| anyhow!("写入简体标签失败: {e}"))?;
+            }
+
+            // 4) 歌词改名（先于歌曲，避免 sidecar 跟走逻辑重复处理）
+            let mut lrc_out = None;
+            if let (Some(before), Some(dest)) = (lrc_before.as_ref(), lrc_dest.as_ref()) {
+                move_file(before, dest)?;
+                lrc_out = Some(dest.clone());
+            }
+
+            // 5) 歌曲就地改名；sidecar 歌词跟走
+            let mut song_out = None;
+            if rename_song {
+                move_file(&src, &song_dest)?;
+                move_sidecar_with_audio(&src, &song_dest);
+                song_out = Some(song_dest.clone());
+            }
+
+            let message = match (!changes.is_empty(), rename_song) {
+                (true, true) => format!("字段与文件名已替换为简体（{new_name}）"),
+                (true, false) => "标签字段已替换为简体".to_string(),
+                (false, true) => format!("文件名已替换为简体（{new_name}）"),
+                (false, false) => "已是简体，无需替换".to_string(),
+            };
+            Ok(IssueFixResult {
+                message,
+                song_path: song_out.map(|p| p.to_string_lossy().into()),
+                lrc_path: lrc_out.map(|p| p.to_string_lossy().into()),
             })
         }
         other => Err(anyhow!("未知归档意见类型: {other}")),
@@ -933,6 +1110,131 @@ mod tests {
             "去括号后建议应消失: {:?}",
             status.issues
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 最小合法 PCM WAV（8kHz 单声道 8bit 静音），供标签写回测试用
+    fn make_wav(path: &Path) {
+        let data_size = 1600u32;
+        let mut v: Vec<u8> = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data_size).to_le_bytes());
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        v.extend_from_slice(&1u16.to_le_bytes()); // mono
+        v.extend_from_slice(&8000u32.to_le_bytes());
+        v.extend_from_slice(&8000u32.to_le_bytes()); // byte rate
+        v.extend_from_slice(&1u16.to_le_bytes()); // block align
+        v.extend_from_slice(&8u16.to_le_bytes()); // bits
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&data_size.to_le_bytes());
+        v.extend(std::iter::repeat(0u8).take(data_size as usize));
+        std::fs::write(path, v).unwrap();
+    }
+
+    #[test]
+    fn trad_chars_reported_for_filename_and_fields() {
+        let dir = fresh_dir("trad-issue");
+        let artist_dir = dir.join("archived").join("周杰倫");
+        std::fs::create_dir_all(&artist_dir).unwrap();
+        let audio = artist_dir.join("周杰倫 - 愛在西元前.wav");
+        make_wav(&audio);
+
+        let mut track = track_at(&audio, "愛在西元前", "周杰倫");
+        track.album_artist = "周杰倫".into();
+        let status = check_track(&dir, &track);
+        let trad = status
+            .issues
+            .iter()
+            .find(|i| i.kind == "trad_chars")
+            .expect("应报繁体提示");
+        assert!(trad.optional, "繁体是提示，不影响规范判定: {trad:?}");
+        assert!(status.ok, "仅有繁体提示时仍算规范: {:?}", status.issues);
+        assert!(trad.message.contains("文件名"), "{}", trad.message);
+        assert!(trad.message.contains("曲名"), "{}", trad.message);
+        assert!(trad.message.contains("歌手"), "{}", trad.message);
+        assert!(trad.current.contains("周杰倫 - 愛在西元前"), "{}", trad.current);
+        assert!(trad.expected.contains("周杰伦 - 爱在西元前"), "{}", trad.expected);
+
+        // 全简体不报
+        let clean = fresh_dir("trad-clean");
+        let clean_dir = clean.join("archived").join("周杰伦");
+        std::fs::create_dir_all(&clean_dir).unwrap();
+        let audio2 = clean_dir.join("周杰伦 - 爱在西元前.wav");
+        make_wav(&audio2);
+        let track2 = track_at(&audio2, "爱在西元前", "周杰伦");
+        let status2 = check_track(&clean, &track2);
+        assert!(
+            !status2.issues.iter().any(|i| i.kind == "trad_chars"),
+            "简体不应报繁体: {:?}",
+            status2.issues
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&clean);
+    }
+
+    #[test]
+    fn trad_chars_fix_rewrites_tags_and_renames() {
+        let dir = fresh_dir("trad-fix");
+        let artist_dir = dir.join("archived").join("周杰倫");
+        std::fs::create_dir_all(&artist_dir).unwrap();
+        let audio = artist_dir.join("周杰倫 - 愛在西元前.wav");
+        make_wav(&audio);
+        let lrc = artist_dir.join("周杰倫 - 愛在西元前.lrc");
+        std::fs::write(&lrc, b"[00:00.00]hi").unwrap();
+
+        let mut track = track_at(&audio, "愛在西元前", "周杰倫");
+        track.album_artist = "周杰倫".into();
+
+        let fixed = normalize_issue(&dir, &track, "trad_chars").unwrap();
+        let new_path = fixed.song_path.expect("文件名应转简体改名");
+        assert!(
+            new_path.ends_with("周杰伦 - 爱在西元前.wav"),
+            "改名结果: {new_path}"
+        );
+        assert!(Path::new(&new_path).is_file());
+        assert!(!audio.exists());
+        // 歌词跟走并转简体
+        assert!(artist_dir.join("周杰伦 - 爱在西元前.lrc").is_file());
+        assert!(!lrc.exists());
+
+        // 标签已写回简体
+        let row = crate::scanner::read_track(Path::new(&new_path)).unwrap();
+        assert_eq!(row.title, "爱在西元前");
+        assert_eq!(row.artist, "周杰伦");
+        assert_eq!(row.album_artist, "周杰伦");
+
+        // 修后不再报繁体提示
+        track.path = new_path;
+        track.filename = "周杰伦 - 爱在西元前.wav".into();
+        track.title = "爱在西元前".into();
+        track.artist = "周杰伦".into();
+        track.album_artist = "周杰伦".into();
+        let status = check_track(&dir, &track);
+        assert!(
+            !status.issues.iter().any(|i| i.kind == "trad_chars"),
+            "替换后不应再报繁体: {:?}",
+            status.issues
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trad_field_changes_only_touch_trad_fields() {
+        let dir = fresh_dir("trad-plan");
+        let track = track_at(Path::new(&dir.join("a.wav")), "愛在西元前", "周杰伦");
+        let changes = trad_field_changes(&track);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].field, "title");
+        assert_eq!(changes[0].new, "爱在西元前");
+
+        // 全简体：没有待写字段
+        let clean = track_at(Path::new(&dir.join("b.wav")), "爱在西元前", "周杰伦");
+        assert!(trad_field_changes(&clean).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -180,6 +180,27 @@
   background: var(--success-soft);
 }
 
+/* 繁体提示小标签：文件名/字段含繁体字符（右栏可替换为简体） */
+.trad-mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 1;
+  border: 1px solid var(--warning-soft);
+  background: var(--warning-soft);
+  color: var(--warning);
+  cursor: help;
+}
+
+.trad-mini + .cell-ok,
+.trad-mini + .cell-warn {
+  margin-left: 3px;
+}
+
 /* 归档有问题 → 黄色问号 */
 .track-table td .cell-warn,
 .track-table td.cell-warn {
