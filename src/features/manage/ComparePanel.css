@@ -293,6 +293,32 @@
   font-size: 12px;
 }
 
+/* 歌手级「按专辑归档」开关：归档状态区顶部 */
+.cmp-archive-mode {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  width: fit-content;
+}
+
+.cmp-archive-mode .tertiary {
+  font-size: 11px;
+}
+
+.cmp-archive-mode input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
+}
+
+.cmp-archive-mode input[type="checkbox"]:disabled,
+.cmp-archive-mode:has(input:disabled) {
+  cursor: default;
+}
+
 .cmp-archive-bad {
   margin-left: 8px;
   color: var(--warning);

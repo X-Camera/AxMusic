@@ -2182,6 +2182,25 @@ pub fn archive_normalize(
     Ok(result.message)
 }
 
+/// 切换歌手级「按专辑归档」开关：同歌手（简繁/大小写/标点等价）全部曲目一起切换，
+/// 只改归档目标路径规则（多一层 `{年份} - {专辑}`），不移动磁盘文件；之后由「整理」移动。
+#[tauri::command]
+pub fn archive_set_by_album(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    track_id: i64,
+    by_album: bool,
+) -> Result<(), String> {
+    {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        let db = db_ref(&guard)?;
+        db.set_archive_by_album(track_id, by_album)
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("library://changed", track_id);
+    Ok(())
+}
+
 /// 库根杂项扫描：白名单外的直接子项（见 docs/歌曲归档.md）。
 #[tauri::command]
 pub fn library_root_scan(state: State<'_, AppState>) -> Result<crate::archive::LibraryRootScan, String> {
@@ -3504,6 +3523,7 @@ mod tests {
             catalog_album: None,
             catalog_year: None,
             catalog_track_no: None,
+            archive_by_album: false,
         }
     }
 

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,9 @@ pub struct TrackRow {
     pub catalog_year: Option<String>,
     #[serde(default)]
     pub catalog_track_no: Option<i64>,
+    /// 该歌手是否按专辑归档（歌手级设置的有效值，写入时由 archive_album_artists 派生）
+    #[serde(default)]
+    pub archive_by_album: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,7 +161,7 @@ const TRACK_COLS: &str = "id, path, filename, title, artist, album, album_artist
         (SELECT c.album FROM catalog c WHERE c.id = tracks.catalog_id) AS catalog_album,
         (SELECT c.year FROM catalog c WHERE c.id = tracks.catalog_id) AS catalog_year,
         (SELECT c.track_no FROM catalog c WHERE c.id = tracks.catalog_id) AS catalog_track_no,
-        disc_no";
+        disc_no, archive_by_album";
 
 impl LibraryDb {
     /// Open the working DB at an explicit path (usually `<library>/axmusic.db`).
@@ -176,6 +179,16 @@ impl LibraryDb {
     }
 
     fn migrate(&self) -> Result<()> {
+        // 旧库没有歌手级表：建表后把历史逐曲勾选并入（任一曲勾选 → 该歌手整体开启）
+        let had_archive_album_artists = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'archive_album_artists'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
         self.conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -243,7 +256,8 @@ impl LibraryDb {
                 py_title TEXT,
                 py_artist TEXT,
                 py_album TEXT,
-                py_album_artist TEXT
+                py_album_artist TEXT,
+                archive_by_album INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
@@ -266,6 +280,13 @@ impl LibraryDb {
                 name TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT ''
             );
+
+            -- 按专辑归档的歌手：match_key = text_norm::match_key(歌手名)，简繁/大小写/标点等价
+            CREATE TABLE IF NOT EXISTS archive_album_artists (
+                match_key TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT ''
+            );
             "#,
         )?;
         // Migrate DBs created before the mbid columns existed.
@@ -283,12 +304,20 @@ impl LibraryDb {
             "ALTER TABLE tracks ADD COLUMN py_artist TEXT",
             "ALTER TABLE tracks ADD COLUMN py_album TEXT",
             "ALTER TABLE tracks ADD COLUMN py_album_artist TEXT",
+            // 归档按专辑分文件夹（歌手级有效值，默认 0 = 只到歌手目录）
+            "ALTER TABLE tracks ADD COLUMN archive_by_album INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = self.conn.execute(ddl, []);
         }
         // 历史库补拼音排序键（新库空表秒回）
         if let Err(e) = self.backfill_pinyin_keys() {
             eprintln!("[AxMusic] 拼音排序键回填跳过: {e}");
+        }
+        // 历史逐曲开关 → 歌手级设置（仅首次建表时跑；之后由开关/upsert 维护）
+        if !had_archive_album_artists {
+            if let Err(e) = self.backfill_archive_album_artists() {
+                eprintln!("[AxMusic] 按专辑归档歌手设置回填跳过: {e}");
+            }
         }
         // catalog.mbid 部分唯一索引（空 mbid 不参与）。先收敛历史重复行：
         // 每组保留最小 id，tracks.catalog_id 重指后删多余行；任何一步失败只记录不致命。
@@ -398,6 +427,8 @@ impl LibraryDb {
         let py_artist = crate::text_norm::pinyin_sort_key(&t.artist);
         let py_album = crate::text_norm::pinyin_sort_key(&t.album);
         let py_album_artist = crate::text_norm::pinyin_sort_key(&t.album_artist);
+        // 有效开关以歌手级设置为准：新扫描/导入的曲目自动继承，歌手变更后随 upsert 重算
+        let archive_by_album = self.archive_by_album_for_artist(&t.artist)?;
         self.conn.execute(
             r#"
             INSERT INTO tracks (
@@ -406,9 +437,9 @@ impl LibraryDb {
                 has_cover, has_lyrics, has_lrc, has_year, has_mb_id, tag_status, missing,
                 file_size, mtime, is_deleted,
                 release_type, mb_recording_mbid, mb_release_mbid, updated_at, disc_no,
-                py_title, py_artist, py_album, py_album_artist
+                py_title, py_artist, py_album, py_album_artist, archive_by_album
             ) VALUES (
-                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,0,?22,?23,?24,?25,?26,?27,?28,?29,?30
+                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,0,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31
             )
             ON CONFLICT(path) DO UPDATE SET
                 filename=excluded.filename,
@@ -440,7 +471,8 @@ impl LibraryDb {
                 py_title=excluded.py_title,
                 py_artist=excluded.py_artist,
                 py_album=excluded.py_album,
-                py_album_artist=excluded.py_album_artist
+                py_album_artist=excluded.py_album_artist,
+                archive_by_album=excluded.archive_by_album
             "#,
             params![
                 t.path,
@@ -473,6 +505,7 @@ impl LibraryDb {
                 py_artist,
                 py_album,
                 py_album_artist,
+                archive_by_album as i64,
             ],
         )?;
         // Re-apply any known catalog link (upsert keeps catalog_id on conflict).
@@ -526,6 +559,113 @@ impl LibraryDb {
             "UPDATE tracks SET path = ?1, filename = ?2, updated_at = ?3 WHERE id = ?4",
             params![new_path, new_filename, now_unix_secs(), id],
         )?;
+        Ok(())
+    }
+
+    /// 切换歌手级「按专辑归档」（只影响之后归档的目标路径，不动磁盘文件）。
+    /// 同歌手（简繁/大小写/标点等价，空歌手归 Unknown Artist）全部曲目一起更新，
+    /// 返回受影响曲目数；新扫描/导入的同歌手曲目由 upsert 自动继承。
+    pub fn set_archive_by_album(&self, track_id: i64, by_album: bool) -> Result<usize> {
+        let artist: String = self
+            .conn
+            .query_row(
+                "SELECT artist FROM tracks WHERE id = ?1",
+                params![track_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("曲目不存在"))?;
+        let key = archive_artist_key(&artist);
+        let ts = now_unix_secs();
+        let tx = self.transaction()?;
+        if by_album {
+            tx.execute(
+                "INSERT INTO archive_album_artists (match_key, name, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(match_key) DO UPDATE SET name = excluded.name",
+                params![key, archive_artist_name(&artist), ts],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM archive_album_artists WHERE match_key = ?1",
+                params![key],
+            )?;
+        }
+        let targets: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT id, artist FROM tracks")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .filter(|(_, a)| archive_artist_key(a) == key)
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let mut updated = 0;
+        for id in targets {
+            updated += tx.execute(
+                "UPDATE tracks SET archive_by_album = ?1, updated_at = ?2 WHERE id = ?3",
+                params![by_album as i64, ts, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    fn archive_by_album_for_artist(&self, artist: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM archive_album_artists WHERE match_key = ?1",
+                params![archive_artist_key(artist)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// 历史逐曲开关 → 歌手级设置：任一曲勾选过，该歌手（归一键相同）全部曲目开启。
+    fn backfill_archive_album_artists(&self) -> Result<()> {
+        let rows: Vec<(i64, String, bool)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, artist, archive_by_album FROM tracks")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut enabled: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for (_, artist, flag) in &rows {
+            if *flag {
+                enabled
+                    .entry(archive_artist_key(artist))
+                    .or_insert_with(|| archive_artist_name(artist));
+            }
+        }
+        if enabled.is_empty() {
+            return Ok(());
+        }
+        let ts = now_unix_secs();
+        let tx = self.transaction()?;
+        for (key, name) in &enabled {
+            tx.execute(
+                "INSERT OR IGNORE INTO archive_album_artists (match_key, name, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![key, name, ts],
+            )?;
+        }
+        for (id, artist, flag) in &rows {
+            if !*flag && enabled.contains_key(&archive_artist_key(artist)) {
+                tx.execute(
+                    "UPDATE tracks SET archive_by_album = 1 WHERE id = ?1",
+                    params![id],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1822,7 +1962,23 @@ fn map_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRow> {
         catalog_year: r.get(29)?,
         catalog_track_no: r.get(30)?,
         disc_no: r.get(31)?,
+        archive_by_album: r.get::<_, i64>(32)? != 0,
     })
+}
+
+/// 归档用歌手归一键：空歌手与归档目录一致归 Unknown Artist，
+/// 再按简繁/大小写/标点折叠，使「周杰倫」「周杰伦」共用同一开关。
+fn archive_artist_key(artist: &str) -> String {
+    crate::text_norm::match_key(&archive_artist_name(artist))
+}
+
+fn archive_artist_name(artist: &str) -> String {
+    let name = artist.trim();
+    if name.is_empty() {
+        "Unknown Artist".into()
+    } else {
+        name.into()
+    }
 }
 
 /// 重匹配候选收敛：只认磁盘仍存在的行；时长/扩展名择优后若仍不唯一，
@@ -1954,6 +2110,7 @@ mod tests {
             catalog_album: None,
             catalog_year: None,
             catalog_track_no: None,
+            archive_by_album: false,
         }
     }
 
@@ -2012,6 +2169,100 @@ mod tests {
         assert!(n >= 1, "inherit 应至少补上一条");
         let after = db.get_track_by_path(&probe.path).unwrap().unwrap();
         assert_eq!(after.catalog_id, Some(cat_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_by_album_is_artist_level_and_survives_rescan() {
+        let (dir, db) = temp_db("archive-flag");
+        let artist_dir = dir.join("archived").join("周杰伦");
+        let path_a = artist_dir.join("周杰伦 - 晴天.flac");
+        let path_b = artist_dir.join("周杰倫 - 七里香.flac");
+        let path_c = dir.join("archived").join("蔡依林").join("蔡依林 - 倒带.flac");
+        let path_d = artist_dir.join("周杰伦 - 夜曲.flac");
+        let path = |p: &std::path::Path| p.to_string_lossy().to_string();
+
+        db.upsert_track(&sample_track(&path(&path_a)), 1000, 1)
+            .unwrap();
+        let id_a = db.get_track_by_path(&path(&path_a)).unwrap().unwrap().id;
+
+        // 繁体歌手名：归一键与简体相同
+        let mut b = sample_track(&path(&path_b));
+        b.title = "七里香".into();
+        b.artist = "周杰倫".into();
+        b.album_artist = "周杰倫".into();
+        db.upsert_track(&b, 1000, 1).unwrap();
+        let id_b = db.get_track_by_path(&path(&path_b)).unwrap().unwrap().id;
+
+        let mut c = sample_track(&path(&path_c));
+        c.title = "倒带".into();
+        c.artist = "蔡依林".into();
+        c.album_artist = "蔡依林".into();
+        db.upsert_track(&c, 1000, 1).unwrap();
+        let id_c = db.get_track_by_path(&path(&path_c)).unwrap().unwrap().id;
+
+        // 任一曲勾选 → 该歌手（简繁等价）全部曲目开启
+        let n = db.set_archive_by_album(id_a, true).unwrap();
+        assert_eq!(n, 2);
+        assert!(db.get_track_by_id(id_a).unwrap().unwrap().archive_by_album);
+        assert!(db.get_track_by_id(id_b).unwrap().unwrap().archive_by_album);
+        assert!(!db.get_track_by_id(id_c).unwrap().unwrap().archive_by_album);
+
+        // 新扫描/重扫的同歌手曲目自动继承；歌手变更不会把开关冲掉
+        let mut d = sample_track(&path(&path_d));
+        d.title = "夜曲".into();
+        db.upsert_track(&d, 1000, 1).unwrap();
+        let id_d = db.get_track_by_path(&path(&path_d)).unwrap().unwrap().id;
+        assert!(db.get_track_by_id(id_d).unwrap().unwrap().archive_by_album);
+        db.upsert_track(&sample_track(&path(&path_b)), 1000, 2)
+            .unwrap();
+        assert!(db.get_track_by_id(id_b).unwrap().unwrap().archive_by_album);
+
+        // 取消：同歌手全部关闭，之后的扫描也回到扁平
+        let n = db.set_archive_by_album(id_b, false).unwrap();
+        assert_eq!(n, 3);
+        assert!(!db.get_track_by_id(id_a).unwrap().unwrap().archive_by_album);
+        assert!(!db.get_track_by_id(id_b).unwrap().unwrap().archive_by_album);
+        db.upsert_track(&d, 1000, 2).unwrap();
+        assert!(!db.get_track_by_id(id_d).unwrap().unwrap().archive_by_album);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_by_album_legacy_track_flag_backfills_artist() {
+        let (dir, db) = temp_db("archive-legacy");
+        let artist_dir = dir.join("archived").join("周杰伦");
+        let path_a = artist_dir.join("周杰伦 - 晴天.flac");
+        let path_b = artist_dir.join("周杰伦 - 七里香.flac");
+        let path_c = dir.join("archived").join("蔡依林").join("蔡依林 - 倒带.flac");
+        let path = |p: &std::path::Path| p.to_string_lossy().to_string();
+
+        db.upsert_track(&sample_track(&path(&path_a)), 1000, 1)
+            .unwrap();
+        let mut b = sample_track(&path(&path_b));
+        b.title = "七里香".into();
+        db.upsert_track(&b, 1000, 1).unwrap();
+        let mut c = sample_track(&path(&path_c));
+        c.title = "倒带".into();
+        c.artist = "蔡依林".into();
+        c.album_artist = "蔡依林".into();
+        db.upsert_track(&c, 1000, 1).unwrap();
+
+        // 模拟旧版：只有逐曲列被勾选，歌手级表为空
+        db.raw_conn()
+            .execute(
+                "UPDATE tracks SET archive_by_album = 1 WHERE path = ?1",
+                params![path(&path_a)],
+            )
+            .unwrap();
+        assert!(!db.get_track_by_path(&path(&path_b)).unwrap().unwrap().archive_by_album);
+
+        db.backfill_archive_album_artists().unwrap();
+        assert!(db.get_track_by_path(&path(&path_a)).unwrap().unwrap().archive_by_album);
+        assert!(db.get_track_by_path(&path(&path_b)).unwrap().unwrap().archive_by_album);
+        assert!(!db.get_track_by_path(&path(&path_c)).unwrap().unwrap().archive_by_album);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

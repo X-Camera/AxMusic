@@ -256,6 +256,9 @@ export const api = {
   /** 只修一条归档意见：song_location | song_name | song_strip_version | lyrics_location | lyrics_name | trad_chars（替换为简体） */
   archiveNormalizeIssue: (trackId: number, kind: string) =>
     invoke<string>("archive_normalize_issue", { trackId, kind }),
+  /** 切换歌手级「按专辑归档」（该歌手全部曲目生效；只改目标路径规则，不移动文件） */
+  archiveSetByAlbum: (trackId: number, byAlbum: boolean) =>
+    invoke<void>("archive_set_by_album", { trackId, byAlbum }),
   /** 库根杂项扫描（白名单外直接子项） */
   libraryRootScan: () =>
     invoke<import("./types").LibraryRootScan>("library_root_scan"),

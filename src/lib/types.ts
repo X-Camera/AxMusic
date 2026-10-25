@@ -125,6 +125,8 @@ export interface TrackRow {
   catalog_album: string | null;
   catalog_year: string | null;
   catalog_track_no: number | null;
+  /** 该歌手是否按专辑归档（歌手级开关的有效值，同歌手简繁/大小写/标点视为同一人） */
+  archive_by_album: boolean;
 }
 
 export interface AlbumCard {

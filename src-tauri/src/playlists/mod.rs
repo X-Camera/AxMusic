@@ -864,6 +864,7 @@ mod tests {
             catalog_album: None,
             catalog_year: None,
             catalog_track_no: None,
+            archive_by_album: false,
         };
         db.upsert_track(&row, 1000, 1).unwrap();
 

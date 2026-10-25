@@ -1,6 +1,7 @@
 //! 归档状态检查与规范化 + 库根杂项扫描。
 //!
-//! 歌曲规范：`<库根>/archived/{artist}/{artist} - {title}{version}.{ext}`
+//! 歌曲规范：`<库根>/archived/{artist}[/{年份} - {专辑}]/{artist} - {title}{version}.{ext}`
+//! （专辑层为歌手级可选开关；默认只到歌手目录）
 //! 歌词规范：`<库根>/lrc/{artist} - {title}{version}.lrc`（version 与音频一致）
 //! 库根白名单外的直接子项视为杂项，整理进 `Unarchived/`。
 //!
@@ -133,8 +134,34 @@ pub fn expected_song_filename(
     format!("{}.{}", expected_stem(artist, title, version), ext)
 }
 
-/// 期望歌曲路径：`<库根>/archived/{artist}/{artist} - {title}{version}.{ext}`
-/// version 取自当前音频文件名末尾括号。
+/// 专辑子文件夹名：`{年份} - {专辑}`；年份/专辑空值分别回退 Unknown Year / Unknown Album。
+/// 整段过 `sanitize_segment`（非法字符、保留名、首尾空白/点）。
+fn album_dir_name(year: &str, album: &str) -> String {
+    let year = year.trim();
+    let album = album.trim();
+    let year = if year.is_empty() { "Unknown Year" } else { year };
+    let album = if album.is_empty() { "Unknown Album" } else { album };
+    scanner::sanitize_segment(&format!("{year} - {album}"))
+}
+
+/// 歌曲目标目录：`archived/{artist}/`，按专辑归档时再进一层 `{年份} - {专辑}/`。
+fn expected_song_dir(
+    library_root: &Path,
+    artist: &str,
+    by_album: bool,
+    year: &str,
+    album: &str,
+) -> PathBuf {
+    let dir = paths::library_archived_dir(library_root).join(norm_artist(artist));
+    if by_album {
+        dir.join(album_dir_name(year, album))
+    } else {
+        dir
+    }
+}
+
+/// 期望歌曲路径：`<库根>/archived/{artist}[/{年份} - {专辑}]/{artist} - {title}{version}.{ext}`
+/// version 取自当前音频文件名末尾括号；是否多专辑层看歌手级设置（TrackRow 有效值）。
 pub fn expected_song_path(library_root: &Path, track: &TrackRow) -> PathBuf {
     let audio = Path::new(&track.path);
     let stem = audio
@@ -143,7 +170,16 @@ pub fn expected_song_path(library_root: &Path, track: &TrackRow) -> PathBuf {
         .unwrap_or_default();
     let version = extract_version_suffix(&stem);
     let title = title_with_fallback(track, &stem, version.as_deref());
-    expected_song_path_from(library_root, &track.artist, &title, audio)
+    let version = resolve_version(&title, version);
+    let name = expected_song_filename(&track.artist, &title, version.as_deref(), &file_ext(audio));
+    expected_song_dir(
+        library_root,
+        &track.artist,
+        track.archive_by_album,
+        &track.year,
+        &track.album,
+    )
+    .join(name)
 }
 
 /// 由歌手/歌名/源文件推期望歌曲路径（纳入库管理等无完整 TrackRow 的场景）。
@@ -171,9 +207,7 @@ pub fn expected_song_path_from(
     };
     let version = resolve_version(&title, version);
     let name = expected_song_filename(artist, &title, version.as_deref(), &file_ext(src));
-    paths::library_archived_dir(library_root)
-        .join(norm_artist(artist))
-        .join(name)
+    expected_song_dir(library_root, artist, false, "", "").join(name)
 }
 
 /// 期望歌词路径：`<库根>/lrc/{artist} - {title}{version}.lrc`
@@ -907,6 +941,7 @@ mod tests {
             catalog_album: None,
             catalog_year: None,
             catalog_track_no: None,
+            archive_by_album: false,
         }
     }
 
@@ -939,6 +974,86 @@ mod tests {
             "周杰伦 - 晴天.mp3"
         );
         assert_eq!(expected_stem("", "", None), "Unknown Artist - Unknown");
+    }
+
+    #[test]
+    fn album_dir_name_fallbacks_and_sanitize() {
+        assert_eq!(album_dir_name("2003", "叶惠美"), "2003 - 叶惠美");
+        assert_eq!(album_dir_name("", ""), "Unknown Year - Unknown Album");
+        assert_eq!(album_dir_name("2003", "a/b:c"), "2003 - a_b_c");
+    }
+
+    #[test]
+    fn album_layer_path_check_and_move() {
+        use std::ffi::OsStr;
+
+        let dir = fresh_dir("album-layer");
+        let artist_dir = dir.join("archived").join("周杰伦");
+        std::fs::create_dir_all(&artist_dir).unwrap();
+        let audio = artist_dir.join("周杰伦 - 晴天.flac");
+        std::fs::write(&audio, b"a").unwrap();
+
+        let mut track = track_at(&audio, "晴天", "周杰伦");
+        track.album = "叶惠美".into();
+        track.year = "2003".into();
+
+        // 默认不按专辑：当前就是规范路径
+        let flat = expected_song_path(&dir, &track);
+        assert!(path_eq(&flat, &audio));
+        let status = check_track(&dir, &track);
+        assert!(
+            !status.issues.iter().any(|i| i.kind == "song_location"),
+            "{:?}",
+            status.issues
+        );
+
+        // 打开开关：期望多一层 `年份 - 专辑`
+        track.archive_by_album = true;
+        let expected = expected_song_path(&dir, &track);
+        assert_eq!(
+            expected.parent().and_then(|p| p.file_name()),
+            Some(OsStr::new("2003 - 叶惠美"))
+        );
+        assert_eq!(
+            expected.file_name(),
+            Some(OsStr::new("周杰伦 - 晴天.flac"))
+        );
+        let status = check_track(&dir, &track);
+        let issue = status
+            .issues
+            .iter()
+            .find(|i| i.kind == "song_location")
+            .expect("应报位置不规范");
+        assert!(issue.expected.contains("2003 - 叶惠美"), "{}", issue.expected);
+
+        // 整理位置：挪进专辑目录，文件名不动
+        let fixed = normalize_issue(&dir, &track, "song_location").unwrap();
+        let new_path = fixed.song_path.unwrap();
+        assert!(Path::new(&new_path).is_file());
+        assert_eq!(
+            Path::new(&new_path).parent().and_then(|p| p.file_name()),
+            Some(OsStr::new("2003 - 叶惠美"))
+        );
+        track.path = new_path;
+        let after = check_track(&dir, &track);
+        assert!(
+            !after.issues.iter().any(|i| i.kind == "song_location"),
+            "{:?}",
+            after.issues
+        );
+
+        // 关掉开关：报告位置不规范，能挪回歌手目录
+        track.archive_by_album = false;
+        assert!(check_track(&dir, &track)
+            .issues
+            .iter()
+            .any(|i| i.kind == "song_location"));
+        let fixed = normalize_issue(&dir, &track, "song_location").unwrap();
+        let back = fixed.song_path.unwrap();
+        assert!(path_eq(Path::new(&back), &audio));
+        assert!(Path::new(&back).is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1000,6 +1115,7 @@ mod tests {
             catalog_album: None,
             catalog_year: None,
             catalog_track_no: None,
+            archive_by_album: false,
         };
 
         let before = check_track(&dir, &track);

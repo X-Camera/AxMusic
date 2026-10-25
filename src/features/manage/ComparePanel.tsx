@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isNil, notNil } from "../../lib/nil";
 import { friendlyErr } from "../../lib/errors";
-import { FileInput, FolderCheck, ImagePlus, Languages, Loader2, RefreshCw, Search, Gauge } from "lucide-react";
+import { confirmText } from "../../lib/dialog";
+import { FileInput, FolderCheck, FolderOpen, ImagePlus, Languages, Loader2, RefreshCw, Search, Gauge } from "lucide-react";
 import { api } from "../../lib/api";
 import type {
   ArchiveStatus,
@@ -72,12 +73,15 @@ export interface CompareData {
 export function ComparePanel({
   trackId,
   onWritten,
+  onArchiveModeChanged,
   onSearchLyrics,
   onScrape,
 }: {
   trackId: number;
   /** 写操作完成后刷新列表并重挂载本面板；可带提示文案（toast） */
   onWritten: (message?: string) => void;
+  /** 按专辑归档开关变化：刷新列表/归档列状态（不重挂载本面板） */
+  onArchiveModeChanged: () => void;
   /** 打开当前曲目的搜索歌词面板 */
   onSearchLyrics: () => void;
   /** 打开当前曲目的刮削向导 */
@@ -96,6 +100,8 @@ export function ComparePanel({
   const [catalogCover, setCatalogCover] = useState<string | null>(null);
   const [coverOpen, setCoverOpen] = useState(false);
   const [archive, setArchive] = useState<ArchiveStatus | null>(null);
+  const [byAlbum, setByAlbum] = useState(false);
+  const [togglingAlbum, setTogglingAlbum] = useState(false);
   const [normalizing, setNormalizing] = useState<string | null>(null);
   const [rgScan, setRgScan] = useState<ReplayGainScan | null>(null);
   const [rgTags, setRgTags] = useState<ReplayGainTags | null>(null);
@@ -104,7 +110,7 @@ export function ComparePanel({
 
   /** 任一写操作在途即锁住全部写按钮：它们最终都写同一个音频文件，并发会相互覆盖 */
   const writing =
-    writingField !== null || writingCover || writingTags || normalizing !== null || writingRg;
+    writingField !== null || writingCover || writingTags || normalizing !== null || writingRg || togglingAlbum;
 
   // onWritten 身份随父组件重渲染变化；用 ref 保持加载 effect 稳定
   const onWrittenRef = useRef(onWritten);
@@ -120,6 +126,7 @@ export function ComparePanel({
     setCatalogCover(null);
     setDraft({});
     setArchive(null);
+    setByAlbum(false);
     setRgScan(null);
     setRgTags(null);
     (async () => {
@@ -127,6 +134,7 @@ export function ComparePanel({
         const d = await api.catalogCompare(trackId);
         if (!cancelled) {
           setData(d);
+          setByAlbum(d.track.archive_by_album);
           setActiveCatId(d.catalog?.id ?? d.matches?.[0]?.id ?? null);
           setCatalogCover(d.cover_data);
           setDraft({
@@ -166,6 +174,15 @@ export function ComparePanel({
     const artist = data.catalog?.artist || data.track.artist || "未知歌手";
     const title = data.catalog?.title || data.track.title || data.track.filename;
     return `${artist} - ${title}`;
+  }, [data]);
+
+  /** 在资源管理器中打开当前歌曲所在文件夹 */
+  const openSongFolder = useCallback(() => {
+    if (!data) return;
+    const path = data.track.path;
+    const sep = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+    if (sep <= 0) return;
+    void api.openPath(path.slice(0, sep)).catch((e) => setError(friendlyErr(e)));
   }, [data]);
 
   /** 当前选用的 catalog（多候选切换）；无 matches 时退回关联行 */
@@ -340,6 +357,41 @@ export function ComparePanel({
     [trackId, onWritten],
   );
 
+  const toggleByAlbum = useCallback(
+    async (next: boolean) => {
+      if (!data) return;
+      // 先跟手勾选，取消/失败再回滚，避免受控 checkbox 停在原生切换态
+      setByAlbum(next);
+      const artist = data.track.artist.trim() || "未知歌手";
+      const ok = await confirmText(
+        next ? "按专辑归档（该歌手）" : "取消按专辑归档（该歌手）",
+        next
+          ? `将对歌手「${artist}」的全部歌曲启用按专辑归档：整理时在歌手文件夹下再建一层「年份 - 专辑名」。已在歌手目录的歌曲需再点「整理」才会移入。确定启用？`
+          : `将对歌手「${artist}」的全部歌曲取消按专辑归档：整理时只放到歌手文件夹。已在专辑文件夹的歌曲需再点「整理」才会移出。确定取消？`,
+      );
+      if (!ok) {
+        setByAlbum(!next);
+        return;
+      }
+      setTogglingAlbum(true);
+      setError(null);
+      try {
+        await api.archiveSetByAlbum(trackId, next);
+      } catch (e) {
+        setByAlbum(!next);
+        setError(friendlyErr(e));
+        setTogglingAlbum(false);
+        return;
+      }
+      // 开关已落库；后续只是刷新状态，失败不回滚开关
+      const map = await api.archiveCheckBatch([trackId]).catch(() => null);
+      if (map && notNil(map[trackId])) setArchive(map[trackId]);
+      onArchiveModeChanged();
+      setTogglingAlbum(false);
+    },
+    [data, trackId, onArchiveModeChanged],
+  );
+
   const scanReplayGain = useCallback(async () => {
     setScanningRg(true);
     setError(null);
@@ -389,6 +441,14 @@ export function ComparePanel({
             title="在线搜索歌词（LRCLIB / 网易云 / QQ音乐）"
           >
             <Search size={14} /> 歌词
+          </button>
+          <button
+            className="btn"
+            title="在资源管理器中打开歌曲所在文件夹"
+            disabled={!data}
+            onClick={openSongFolder}
+          >
+            <FolderOpen size={14} /> 目录
           </button>
         </div>
       </header>
@@ -570,6 +630,24 @@ export function ComparePanel({
               ))}
             {tradIssue && <span className="cmp-archive-trad">含繁体</span>}
           </div>
+          <label
+            className="cmp-archive-mode"
+            title="按歌手生效：同歌手（简繁/大小写/标点等价）全部歌曲一起切换；勾选后归档到 archived/{歌手}/{年份} - {专辑}/"
+          >
+            <input
+              type="checkbox"
+              checked={byAlbum}
+              disabled={writing}
+              onChange={(e) => void toggleByAlbum(e.target.checked)}
+            />
+            按专辑归档
+            <span className="tertiary">该歌手全部歌曲</span>
+          </label>
+          {byAlbum && (!data.track.year.trim() || !data.track.album.trim()) && (
+            <div className="tertiary cmp-hint">
+              年份或专辑为空，会归到「Unknown Year - Unknown Album」；建议先补字段。
+            </div>
+          )}
           {isNil(data.track.catalog_id) && (
             <div className="tertiary cmp-hint">先要刮削，关联 catalog 后再整理归档</div>
           )}

@@ -257,6 +257,7 @@ pub fn run() {
             commands::archive_check_batch,
             commands::archive_normalize,
             commands::archive_normalize_issue,
+            commands::archive_set_by_album,
             commands::library_root_scan,
             commands::library_root_organize,
             commands::library_import_preview,

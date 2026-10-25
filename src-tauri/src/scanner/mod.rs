@@ -234,6 +234,7 @@ pub fn read_track(path: &Path) -> Result<TrackRow> {
         catalog_album: None,
         catalog_year: None,
         catalog_track_no: None,
+        archive_by_album: false,
     };
 
     if let Some(tag) = tag {

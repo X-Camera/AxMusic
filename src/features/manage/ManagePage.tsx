@@ -431,6 +431,7 @@ export function ManagePage() {
                       void reloadTracks();
                       if (msg) setToast(msg);
                     }}
+                    onArchiveModeChanged={() => void reloadTracks()}
                     onSearchLyrics={() => {
                       const t = tracks.find((x) => x.id === compareId);
                       if (!t) return;

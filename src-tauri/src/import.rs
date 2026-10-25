@@ -1037,6 +1037,7 @@ pub fn run(
                 catalog_album: None,
                 catalog_year: None,
                 catalog_track_no: None,
+                archive_by_album: false,
             };
             match db.upsert_track(&row, row.file_size as u64, row.mtime as u64) {
                 Ok(_) => result.songs_added += 1,
