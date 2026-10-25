@@ -3278,6 +3278,15 @@ pub fn favorite_toggle(
     playlists::favorite_toggle(Path::new(&root), &item)
 }
 
+/// 切换喜爱歌手；返回切换后是否已喜爱。歌手页按此置顶。
+#[tauri::command]
+pub fn favorite_artist_toggle(state: State<'_, AppState>, artist: String) -> Result<bool, String> {
+    let guard = require_db(&state)?;
+    let db = db_ref(&guard)?;
+    db.toggle_favorite_artist(&artist)
+        .map_err(|e| e.to_string())
+}
+
 // ── 听歌历史 ────────────────────────────────────────────────────────
 
 /// 听歌总览（`since` Unix 毫秒下界，缺省 = 全部）。

@@ -92,6 +92,9 @@ pub struct ArtistCard {
     /// 封面懒加载样例曲目（组内优先有封面的）
     pub cover_track_path: Option<String>,
     pub cover_track_mtime: i64,
+    /// 已标记喜爱（歌手页置顶）
+    #[serde(default)]
+    pub favorited: bool,
 }
 
 /// 管理页右栏「库统计」面板的聚合数据。
@@ -255,6 +258,13 @@ impl LibraryDb {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            -- 喜爱歌手：match_key = text_norm::match_key(歌手名)，简繁/大小写/标点等价
+            CREATE TABLE IF NOT EXISTS favorite_artists (
+                match_key TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT ''
             );
             "#,
         )?;
@@ -972,7 +982,7 @@ impl LibraryDb {
              GROUP BY artist_name
              ORDER BY MIN(artist_py), artist_name",
         )?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], |r| {
                 Ok(ArtistCard {
                     name: r.get(0)?,
@@ -981,10 +991,57 @@ impl LibraryDb {
                     has_cover: r.get::<_, i64>(3)? != 0,
                     cover_track_path: r.get(4)?,
                     cover_track_mtime: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    favorited: false,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let favorites = self.favorite_artist_keys()?;
+        for card in rows.iter_mut() {
+            card.favorited = favorites.contains(&crate::text_norm::match_key(&card.name));
+        }
+        // 稳定排序：喜爱的整体置顶，组内保持上面的拼音序
+        rows.sort_by_key(|card| !card.favorited);
         Ok(rows)
+    }
+
+    fn favorite_artist_keys(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT match_key FROM favorite_artists")?;
+        let keys = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
+        Ok(keys)
+    }
+
+    /// 切换喜爱歌手；返回切换后是否已喜爱。按归一匹配键存取，简繁/大小写/标点等价。
+    pub fn toggle_favorite_artist(&self, name: &str) -> Result<bool> {
+        let name = name.trim();
+        let key = crate::text_norm::match_key(name);
+        if key.is_empty() {
+            anyhow::bail!("歌手名为空，无法标记喜爱");
+        }
+        let exists = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM favorite_artists WHERE match_key = ?1",
+                params![key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if exists {
+            self.conn.execute(
+                "DELETE FROM favorite_artists WHERE match_key = ?1",
+                params![key],
+            )?;
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO favorite_artists (match_key, name, created_at) VALUES (?1, ?2, ?3)",
+            params![key, name, now_unix_secs()],
+        )?;
+        Ok(true)
     }
 
     /// 歌手名匹配：与 list_artists 聚合口径一致（album_artist 优先，空则 artist）。
@@ -2366,6 +2423,43 @@ mod tests {
         let tracks = db.tracks_of_artist("周杰伦").unwrap();
         let albums: Vec<&str> = tracks.iter().map(|t| t.album.as_str()).collect();
         assert_eq!(albums, ["十一月的萧邦", "叶惠美"], "曲目应按专辑拼音分组排序");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 喜爱歌手：标记后整体置顶（组内仍按拼音），取消后回到原位；简繁等价。
+    #[test]
+    fn favorite_artists_sort_first_and_toggle() {
+        let (dir, db) = temp_db("fav-artists");
+
+        for (i, artist) in ["阿杜", "林俊杰", "周杰伦"].iter().enumerate() {
+            let mut t = sample_track(&dir.join(format!("{artist}.flac")).to_string_lossy());
+            t.title = "歌".into();
+            t.artist = (*artist).into();
+            t.album_artist = (*artist).into();
+            db.upsert_track(&t, 1000, i as u64 + 1).unwrap();
+        }
+
+        let names = |list: &[ArtistCard]| list.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        let wall = db.list_artists().unwrap();
+        assert_eq!(names(&wall), ["阿杜", "林俊杰", "周杰伦"]);
+        assert!(wall.iter().all(|a| !a.favorited));
+
+        assert!(db.toggle_favorite_artist("林俊杰").unwrap());
+        let wall = db.list_artists().unwrap();
+        assert_eq!(names(&wall), ["林俊杰", "阿杜", "周杰伦"], "喜爱歌手应置顶");
+        assert!(wall[0].favorited);
+
+        // 繁体的「林俊傑」命中同一条喜爱（match_key 繁→简）
+        assert!(!db.toggle_favorite_artist("林俊傑").unwrap());
+        let wall = db.list_artists().unwrap();
+        assert_eq!(names(&wall), ["阿杜", "林俊杰", "周杰伦"], "取消喜爱应回到拼音原位");
+        assert!(wall.iter().all(|a| !a.favorited));
+
+        assert!(db.toggle_favorite_artist("周杰伦").unwrap());
+        assert!(db.toggle_favorite_artist("阿杜").unwrap());
+        let wall = db.list_artists().unwrap();
+        assert_eq!(names(&wall), ["阿杜", "周杰伦", "林俊杰"], "多位喜爱仍按拼音");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

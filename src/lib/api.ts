@@ -294,6 +294,9 @@ export const api = {
   favoritePaths: () => invoke<string[]>("favorite_paths"),
   favoriteToggle: (item: PlaylistAddItem) =>
     invoke<import("./types").FavoriteToggleResult>("favorite_toggle", { item }),
+  /** 切换喜爱歌手；返回切换后是否已喜爱 */
+  favoriteArtistToggle: (artist: string) =>
+    invoke<boolean>("favorite_artist_toggle", { artist }),
   // ── 听歌历史（since = Unix 毫秒下界，缺省全部；limit 缺省由后端裁决）──
   listenSummary: (since?: number) =>
     invoke<import("./types").ListenSummary>("listen_summary", { since: since ?? null }),

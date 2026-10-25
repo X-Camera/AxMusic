@@ -149,6 +149,8 @@ export interface ArtistCard {
   has_cover: boolean;
   cover_track_path: string | null;
   cover_track_mtime: number;
+  /** 已标记喜爱（歌手页置顶） */
+  favorited: boolean;
 }
 
 /** 管理页右栏「库统计」聚合数据 */

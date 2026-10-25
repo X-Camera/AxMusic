@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { friendlyErr } from "../../lib/errors";
-import { ListPlus, Play, UserRound } from "lucide-react";
+import { Heart, ListPlus, Play, UserRound } from "lucide-react";
 
 import { api, formatTime, trackRowToAddItem, trackRowToQueueItem } from "../../lib/api";
 import { fieldHit } from "../../lib/textNorm";
@@ -60,7 +60,8 @@ export function ArtistsPage() {
       found.has_cover !== selected.has_cover ||
       found.cover_track_path !== selected.cover_track_path ||
       found.track_count !== selected.track_count ||
-      found.album_count !== selected.album_count
+      found.album_count !== selected.album_count ||
+      found.favorited !== selected.favorited
     ) {
       setSelected((cur) => (cur && cur.name === found.name ? found : cur));
     }
@@ -109,6 +110,7 @@ export function ArtistsPage() {
         has_cover: false,
         cover_track_path: null,
         cover_track_mtime: 0,
+        favorited: false,
       } satisfies ArtistCard);
     void openArtist(found);
   }, [pendingArtist, artists, clearPendingArtist]);
@@ -147,6 +149,32 @@ export function ArtistsPage() {
     void playQueue([trackRowToQueueItem(t)], 0);
   }
 
+  async function toggleArtistFavorite(name: string, e?: React.MouseEvent) {
+    e?.stopPropagation();
+    const cur =
+      artists.find((a) => a.name === name) ??
+      (selected?.name === name ? selected : null);
+    const willFav = !(cur?.favorited ?? false);
+    const apply = (fav: boolean) => {
+      // 先本地重排（稳定排序，喜爱置顶、组内保持原序），后端成功后重拉校正
+      setArtists((list) =>
+        [...list]
+          .map((a) => (a.name === name ? { ...a, favorited: fav } : a))
+          .sort((a, b) => Number(b.favorited) - Number(a.favorited)),
+      );
+      setSelected((s) => (s && s.name === name ? { ...s, favorited: fav } : s));
+    };
+    apply(willFav);
+    try {
+      const fav = await api.favoriteArtistToggle(name);
+      apply(fav);
+      void reload();
+    } catch (e) {
+      apply(!willFav);
+      showToast(`操作失败：${friendlyErr(e)}`);
+    }
+  }
+
   const artistInitial = (name: string) => (name || "?").slice(0, 1).toUpperCase();
 
   return (
@@ -157,29 +185,27 @@ export function ArtistsPage() {
         onSearch={selected ? undefined : setQuery}
         onBack={selected ? closeArtist : undefined}
         actions={
-          selected ? (
-            <>
-              {toast && <span className="ok-toast">{toast}</span>}
-              {tracks.length > 0 && (
-                <>
-                  <button
-                    className="btn"
-                    title="全部曲目加入歌单"
-                    onClick={() => setPickerItems(tracks.map(trackRowToAddItem))}
-                  >
-                    <ListPlus size={15} /> 加入歌单
-                  </button>
-                  <button
-                    className="btn btn-primary"
-                    title="播放该歌手全部曲目"
-                    onClick={() => void playArtist(selected)}
-                  >
-                    <Play size={15} /> 播放全部
-                  </button>
-                </>
-              )}
-            </>
-          ) : undefined
+          <>
+            {toast && <span className="ok-toast">{toast}</span>}
+            {selected && tracks.length > 0 && (
+              <>
+                <button
+                  className="btn"
+                  title="全部曲目加入歌单"
+                  onClick={() => setPickerItems(tracks.map(trackRowToAddItem))}
+                >
+                  <ListPlus size={15} /> 加入歌单
+                </button>
+                <button
+                  className="btn btn-primary"
+                  title="播放该歌手全部曲目"
+                  onClick={() => void playArtist(selected)}
+                >
+                  <Play size={15} /> 播放全部
+                </button>
+              </>
+            )}
+          </>
         }
       />
       <div className="page-scroll" ref={scrollRef}>
@@ -194,8 +220,24 @@ export function ArtistsPage() {
                 size="detail"
               />
               <div className="artist-hero-meta">
-                <div className="display" style={{ fontSize: 24, marginBottom: 8 }}>
-                  {selected.name || "Unknown Artist"}
+                <div className="artist-hero-name">
+                  <div className="display" style={{ fontSize: 24 }}>
+                    {selected.name || "Unknown Artist"}
+                  </div>
+                  <button
+                    type="button"
+                    className={`fav-heart${selected.favorited ? " on" : ""}`}
+                    title={selected.favorited ? "取消喜爱歌手" : "喜爱歌手"}
+                    aria-label={selected.favorited ? "取消喜爱歌手" : "喜爱歌手"}
+                    aria-pressed={selected.favorited}
+                    onClick={() => void toggleArtistFavorite(selected.name)}
+                  >
+                    <Heart
+                      size={18}
+                      fill={selected.favorited ? "currentColor" : "none"}
+                      strokeWidth={selected.favorited ? 0 : 1.75}
+                    />
+                  </button>
                 </div>
                 <div className="tertiary">
                   {/* 详情到达后按真实列表计数：曲目口径比墙聚合宽（含演唱客串），墙计数会偏小 */}
@@ -324,9 +366,9 @@ export function ArtistsPage() {
         ) : (
           <div className="artist-wall" key="wall">
             {filtered.map((a) => (
-              <button
-                key={a.name}
+              <div
                 className="artist-card"
+                key={a.name}
                 title="打开歌手"
                 onClick={() => void openArtist(a)}
               >
@@ -342,11 +384,27 @@ export function ArtistsPage() {
                     <UserRound size={36} strokeWidth={1.5} />
                   </span>
                 </div>
-                <div className="artist-name">{a.name || "Unknown Artist"}</div>
+                <div className="artist-name-row">
+                  <div className="artist-name">{a.name || "Unknown Artist"}</div>
+                  <button
+                    type="button"
+                    className={`fav-heart inline artist-fav${a.favorited ? " on" : ""}`}
+                    title={a.favorited ? "取消喜爱歌手" : "喜爱歌手"}
+                    aria-label={a.favorited ? "取消喜爱歌手" : "喜爱歌手"}
+                    aria-pressed={a.favorited}
+                    onClick={(e) => void toggleArtistFavorite(a.name, e)}
+                  >
+                    <Heart
+                      size={14}
+                      fill={a.favorited ? "currentColor" : "none"}
+                      strokeWidth={a.favorited ? 0 : 1.75}
+                    />
+                  </button>
+                </div>
                 <div className="artist-sub tertiary">
                   {a.album_count} 专 · {a.track_count} 首
                 </div>
-              </button>
+              </div>
             ))}
           </div>
         )}

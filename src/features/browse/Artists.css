@@ -15,6 +15,7 @@
   width: 100%;
   padding: 0;
   background: transparent;
+  cursor: pointer;
   transition: transform var(--dur) var(--ease-out);
 }
 
@@ -59,12 +60,32 @@
   border-radius: 50%;
 }
 
+.artist-name-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  max-width: 100%;
+  min-width: 0;
+}
+
 .artist-name {
   font-weight: 600;
   max-width: 100%;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 名称旁的喜爱心形：未喜爱时弱化，悬停/已喜爱时提亮 */
+.artist-fav {
+  opacity: 0.55;
+}
+
+.artist-card:hover .artist-fav,
+.artist-fav.on {
+  opacity: 1;
 }
 
 .artist-sub {
@@ -86,6 +107,14 @@
 }
 
 .artist-hero-meta {
+  min-width: 0;
+}
+
+.artist-hero-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: 8px;
   min-width: 0;
 }
 

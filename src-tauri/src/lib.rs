@@ -272,6 +272,7 @@ pub fn run() {
             commands::playlist_clean_missing,
             commands::favorite_paths,
             commands::favorite_toggle,
+            commands::favorite_artist_toggle,
             commands::listen_summary,
             commands::listen_top,
             commands::listen_recent,
