@@ -781,6 +781,99 @@ pub async fn track_cover_image(
     .map_err(|e| e.to_string())?
 }
 
+/// 年度报告临时补图：按专辑/歌手名多源搜索最匹配图片，返回 640px JPEG data URL。
+/// 只读写临时缓存，不写数据库、不改音频文件；找不到返回 None。
+#[tauri::command]
+pub async fn annual_image_lookup(
+    kind: String,
+    album: Option<String>,
+    artist: Option<String>,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    let kind = kind.trim().to_ascii_lowercase();
+    if kind != "cover" && kind != "artist" {
+        return Err("未知图片类型".into());
+    }
+    let album = album.unwrap_or_default();
+    let artist = artist.unwrap_or_default();
+    let title = title.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        annual_image_lookup_blocking(&kind, &album, &artist, &title)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn annual_image_lookup_blocking(
+    kind: &str,
+    album: &str,
+    artist: &str,
+    title: &str,
+) -> Result<Option<String>, String> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    if album.trim().is_empty() && artist.trim().is_empty() && title.trim().is_empty() {
+        return Ok(None);
+    }
+    let cache_dir = std::env::temp_dir().join("axmusic").join("annual-art");
+    let cache_path = cache_dir.join(format!(
+        "{kind}-{}.jpg",
+        annual_image_cache_key(kind, album, artist, title)
+    ));
+    let bytes = match std::fs::read(&cache_path) {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            let fetched = if kind == "artist" {
+                crate::scraper::annual_art::artist_image(artist)
+            } else {
+                crate::scraper::annual_art::cover_image(album, artist, title)
+            };
+            let Some(raw) = fetched else { return Ok(None) };
+            let Some(jpg) = jpeg_thumb(&raw, 640) else {
+                return Ok(None);
+            };
+            std::fs::create_dir_all(&cache_dir).ok();
+            crate::paths::write_atomic(&cache_path, &jpg).ok();
+            jpg
+        }
+    };
+    Ok(Some(format!(
+        "data:image/jpeg;base64,{}",
+        B64.encode(bytes)
+    )))
+}
+
+fn annual_image_cache_key(kind: &str, album: &str, artist: &str, title: &str) -> String {
+    use std::hash::{Hash as _, Hasher as _};
+    // 有专辑名时只认专辑（同专辑多首共用一次补图）；没有专辑才退回曲名
+    let (album_key, title_key) = if album.trim().is_empty() {
+        (String::new(), crate::text_norm::title_match_key(title))
+    } else {
+        (crate::text_norm::match_key(album), String::new())
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!(
+        "{}|{}|{}|{}",
+        kind,
+        album_key,
+        crate::text_norm::match_key(artist),
+        title_key
+    )
+    .hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+fn jpeg_thumb(bytes: &[u8], max_edge: u32) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = img.thumbnail(max_edge, max_edge);
+    let mut buf = std::io::Cursor::new(Vec::new());
+    thumb
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut buf, 85,
+        ))
+        .ok()?;
+    Some(buf.into_inner())
+}
+
 /// 保存前端生成的 PNG（年度报告导出）：只接受 .png 路径，避免变成任意文件写入口。
 #[tauri::command]
 pub async fn save_png_file(path: String, data: String) -> Result<String, String> {
@@ -862,18 +955,9 @@ fn cover_image_blocking(
             let Some(pic) = pic else { return Ok(None) };
 
             // webp/gif 等未启用格式解码失败 → 占位图（已知限制）
-            let img = match image::load_from_memory(pic.data()) {
-                Ok(i) => i,
-                Err(_) => return Ok(None),
+            let Some(b) = jpeg_thumb(pic.data(), max_edge) else {
+                return Ok(None);
             };
-            let thumb = img.thumbnail(max_edge, max_edge);
-            let mut buf = std::io::Cursor::new(Vec::new());
-            thumb
-                .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
-                    &mut buf, 85,
-                ))
-                .map_err(|e| e.to_string())?;
-            let b = buf.into_inner();
             if let Some(p) = &cache_path {
                 // 原子写：截断的缓存缩略图会被长期复用（裂图）
                 crate::paths::write_atomic(p, &b).ok();

@@ -282,6 +282,7 @@ pub fn run() {
             commands::listen_annual_report,
             commands::listen_years,
             commands::track_cover_image,
+            commands::annual_image_lookup,
             commands::save_png_file,
             commands::shell_menu_status,
             commands::shell_menu_register,

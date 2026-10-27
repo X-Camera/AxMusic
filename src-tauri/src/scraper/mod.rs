@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+pub mod annual_art;
 mod coverart;
 pub mod itunes;
 pub mod musicbrainz;

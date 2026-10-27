@@ -324,6 +324,17 @@ export const api = {
   /** 年度报告：since/until 为本地年界（Unix 毫秒，含下界不含上界） */
   listenAnnual: (since: number, until: number) =>
     invoke<import("./types").AnnualReport>("listen_annual_report", { since, until }),
+  /** 年度报告空封面补图：按专辑/歌手名多源搜索最匹配图片（仅临时缓存，不写库）；找不到返回 null */
+  annualImageLookup: (
+    kind: "cover" | "artist",
+    q: { album?: string; artist?: string; title?: string },
+  ) =>
+    invoke<string | null>("annual_image_lookup", {
+      kind,
+      album: q.album || null,
+      artist: q.artist || null,
+      title: q.title || null,
+    }),
 
   /** 报告用大封面（默认 640px，缓存于 `<库>/covers/.thumbs/`） */
   trackCoverImage: (path: string, maxEdge?: number) =>

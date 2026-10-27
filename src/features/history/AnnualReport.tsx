@@ -32,17 +32,40 @@ import {
 } from "./annualReportRender";
 import "./AnnualReport.css";
 
-function collectCoverPaths(report: AnnualReport): string[] {
-  const set = new Set<string>();
-  const add = (p: string | null | undefined) => {
-    if (p) set.add(p);
+interface CoverTarget {
+  path: string;
+  album: string;
+  artist: string;
+  title: string;
+  /** 年度歌手头像槽：内置封面缺失时按歌手名补图 */
+  artistSlot: string;
+}
+
+function collectCoverTargets(report: AnnualReport): CoverTarget[] {
+  const byPath = new Map<string, CoverTarget>();
+  const add = (
+    path: string | null | undefined,
+    meta?: { album?: string; artist?: string; title?: string },
+    artistSlot?: string,
+  ) => {
+    if (!path) return;
+    let t = byPath.get(path);
+    if (!t) {
+      t = { path, album: "", artist: "", title: "", artistSlot: "" };
+      byPath.set(path, t);
+    }
+    if (!t.album && meta?.album) t.album = meta.album.trim();
+    if (!t.artist && meta?.artist) t.artist = meta.artist.trim();
+    if (!t.title && meta?.title) t.title = meta.title.trim();
+    if (!t.artistSlot && artistSlot) t.artistSlot = artistSlot.trim();
   };
-  report.top_tracks.forEach((t) => add(t.path));
-  report.top_artists.forEach((t) => add(t.path));
-  report.top_albums.forEach((a) => add(a.path));
-  add(report.first_event?.path);
-  add(report.last_event?.path);
-  return [...set];
+  report.top_tracks.forEach((t) => add(t.path, t));
+  report.top_albums.forEach((a) => add(a.path, a));
+  add(report.first_event?.path, report.first_event ?? undefined);
+  add(report.last_event?.path, report.last_event ?? undefined);
+  const topArtist = report.top_artists[0];
+  if (topArtist) add(topArtist.path, undefined, topArtist.artist);
+  return [...byPath.values()];
 }
 
 function loadImage(url: string): Promise<HTMLImageElement> {
@@ -127,31 +150,80 @@ export function AnnualReportOverlay({
     };
   }, [year]);
 
-  // 封面一次预加载完再放动画，避免动画过程中反复重绘
+  // 封面一次预加载完再放动画，避免动画过程中反复重绘；
+  // 内嵌封面缺失时按专辑/歌手临时刮削补图（仅本次展示，后端只写临时缓存）
   useEffect(() => {
     if (!report) return;
-    const paths = collectCoverPaths(report);
-    if (paths.length === 0) {
+    const targets = collectCoverTargets(report);
+    if (targets.length === 0) {
       setCoversLoading(false);
       return;
     }
     let alive = true;
     const map = new Map<string, HTMLImageElement>();
     setCoversLoading(true);
-    const queue = [...paths];
+    const queue = [...targets];
+    const scrapes = new Map<string, Promise<string | null>>();
+    const decodes = new Map<string, Promise<HTMLImageElement | null>>();
+    // 补图要联网：整批最多等 15s，超时先出报告，后端结果留给下次打开
+    const deadline = performance.now() + 15000;
+    const budget = (cap: number) => Math.max(0, Math.min(cap, deadline - performance.now()));
+
+    const scrape = (kind: "cover" | "artist", target: CoverTarget) => {
+      const query =
+        kind === "artist"
+          ? { artist: target.artistSlot }
+          : { album: target.album, artist: target.artist, title: target.title };
+      const key =
+        kind === "artist"
+          ? `artist|${target.artistSlot.toLowerCase()}`
+          : target.album
+            ? `cover|${target.album.toLowerCase()}|${target.artist.toLowerCase()}`
+            : `cover||${target.artist.toLowerCase()}|${target.title.toLowerCase()}`;
+      let p = scrapes.get(key);
+      if (!p) {
+        p = withTimeout(
+          api.annualImageLookup(kind, query).catch(() => null),
+          budget(8000),
+          null,
+        );
+        scrapes.set(key, p);
+      }
+      return p;
+    };
+
+    const decode = (url: string) => {
+      let p = decodes.get(url);
+      if (!p) {
+        p = withTimeout(loadImage(url).catch(() => null), 5000, null);
+        decodes.set(url, p);
+      }
+      return p;
+    };
+
     const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
       while (alive) {
-        const path = queue.shift();
-        if (!path) break;
+        const target = queue.shift();
+        if (!target || performance.now() >= deadline) break;
+        let url: string | null = null;
         try {
-          const url = await withTimeout(api.trackCoverImage(path, 640), 5000, null);
-          if (!url || !alive) continue;
-          const img = await withTimeout(loadImage(url), 5000, null);
-          if (!img || !alive) continue;
-          map.set(path, img);
+          url = await withTimeout(
+            api.trackCoverImage(target.path, 640).catch(() => null),
+            budget(5000),
+            null,
+          );
+          if (!url && (target.album || target.title)) {
+            url = await scrape("cover", target);
+          }
+          if (!url && target.artistSlot) {
+            url = await scrape("artist", target);
+          }
         } catch {
-          // 单张封面失败保留首字母占位
+          // 单张补图失败保留首字母占位
         }
+        if (!url || !alive) continue;
+        const img = await decode(url);
+        if (img && alive) map.set(target.path, img);
       }
     });
     void Promise.all(workers).then(() => {
@@ -427,7 +499,7 @@ export function AnnualReportOverlay({
           {busy && (
             <div className="annual-loading">
               <Loader2 size={28} className="annual-spin" />
-              <span>{loading ? "正在整理这一年的回忆…" : "正在加载封面…"}</span>
+              <span>{loading ? "正在整理这一年的回忆…" : "正在补全封面…"}</span>
             </div>
           )}
           {!busy && error && <div className="annual-error">{error}</div>}
