@@ -4,7 +4,8 @@
   background: rgba(0, 0, 0, 0.55);
   display: grid;
   place-items: center;
-  z-index: 80;
+  /* 高于满窗页/年度报告（150），弹窗始终可见 */
+  z-index: 155;
   padding: 24px;
 }
 

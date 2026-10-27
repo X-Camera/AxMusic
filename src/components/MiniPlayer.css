@@ -419,6 +419,12 @@
   width: 88px;
 }
 
+/* 音量条圆点平时隐藏，填充不做半宽补偿：100% 直达轨道右端，不留空；
+   圆点悬停显形时多出的填充最多 6px，正好被 12px 圆点整段盖住 */
+.mp-volume .mp-slider::-webkit-slider-runnable-track {
+  background-size: calc(var(--pct) * 1%) 100%;
+}
+
 /* 播放错误浮条（引擎 snapshot 透传；如 Opus 暂不支持） */
 .mp-error-toast {
   position: absolute;

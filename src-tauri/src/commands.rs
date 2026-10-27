@@ -8,7 +8,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::library::{AlbumCard, ArtistCard, LibraryDb, LibraryRoot, LibraryStats, TrackFilter, TrackRow};
 use crate::listen_history::{
-    DailyListen, EndReason, ListenEvent, ListenHub, ListenSummary, ListenTracker, TopListenItem,
+    AnnualReport, DailyListen, EndReason, ListenEvent, ListenHub, ListenSummary, ListenTracker,
+    ListenYear, TopListenItem,
 };
 use crate::player::{Player, PlayerSnapshot, QueueItem, TrackInfo};
 use crate::playlists::{
@@ -756,6 +757,60 @@ pub async fn track_cover_thumb(
 
 fn cover_thumb_blocking(path: &Path, thumbs_dir: Option<&Path>) -> Result<Option<String>, String> {
     cover_image_blocking(path, thumbs_dir, 96)
+}
+
+/// 报告用大封面（默认 640px；1024 上限）。缓存与缩略图同目录，按尺寸区分文件。
+#[tauri::command]
+pub async fn track_cover_image(
+    state: State<'_, AppState>,
+    path: String,
+    max_edge: Option<u32>,
+) -> Result<Option<String>, String> {
+    let max_edge = max_edge.unwrap_or(640).clamp(96, 1024);
+    let thumbs_dir = state
+        .settings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .library_root
+        .clone()
+        .map(|root| PathBuf::from(root).join("covers").join(".thumbs"));
+    tauri::async_runtime::spawn_blocking(move || {
+        cover_image_blocking(Path::new(&path), thumbs_dir.as_deref(), max_edge)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 保存前端生成的 PNG（年度报告导出）：只接受 .png 路径，避免变成任意文件写入口。
+#[tauri::command]
+pub async fn save_png_file(path: String, data: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        let p = PathBuf::from(&path);
+        let is_png = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("png"))
+            .unwrap_or(false);
+        if !is_png {
+            return Err("只支持保存 PNG 图片".into());
+        }
+        let bytes = B64
+            .decode(data.as_bytes())
+            .map_err(|_| "图片数据无效".to_string())?;
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("图片数据不是有效的 PNG".into());
+        }
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+            }
+        }
+        std::fs::write(&p, bytes).map_err(|e| format!("写入失败: {e}"))?;
+        Ok(p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Larger cover for the now-playing page (cached beside thumbs at 640px).
@@ -3318,6 +3373,31 @@ pub fn listen_summary(
     db.summary(since).map_err(|e| e.to_string())
 }
 
+/// 常听榜代表路径兜底：快照路径已失效（归档/改名）时按库内重匹配找回。
+fn heal_top_item_paths(state: &AppState, items: &mut [TopListenItem]) {
+    let needs_heal = items
+        .iter()
+        .any(|it| !it.path.is_empty() && !Path::new(&it.path).is_file());
+    if !needs_heal {
+        return;
+    }
+    let Ok(guard) = state.db.lock() else { return };
+    let Some(lib) = guard.as_ref() else { return };
+    for it in items.iter_mut() {
+        if it.path.is_empty() || Path::new(&it.path).is_file() {
+            continue;
+        }
+        if let Ok(Some(row)) = lib.find_track_for_playlist_rematch(
+            &it.path,
+            &it.artist,
+            &it.title,
+            it.track_duration_ms.max(0) as u64,
+        ) {
+            it.path = row.path;
+        }
+    }
+}
+
 /// 常听榜：kind = track | album | artist
 #[tauri::command]
 pub fn listen_top(
@@ -3332,29 +3412,7 @@ pub fn listen_top(
         db.top(&kind, limit.unwrap_or(20).clamp(1, 200), since)
             .map_err(|e| e.to_string())?
     };
-    // 快照路径可能已失效（归档/改名）：卡片封面与播放都按路径取，
-    // 组内又没有存活路径时，用库内重匹配（简繁等价）找回当前路径兜底
-    let needs_heal = items
-        .iter()
-        .any(|it| !it.path.is_empty() && !Path::new(&it.path).is_file());
-    if needs_heal {
-        let guard = state.db.lock().map_err(|e| e.to_string())?;
-        if let Some(lib) = guard.as_ref() {
-            for it in items.iter_mut() {
-                if it.path.is_empty() || Path::new(&it.path).is_file() {
-                    continue;
-                }
-                if let Ok(Some(row)) = lib.find_track_for_playlist_rematch(
-                    &it.path,
-                    &it.artist,
-                    &it.title,
-                    it.track_duration_ms.max(0) as u64,
-                ) {
-                    it.path = row.path;
-                }
-            }
-        }
-    }
+    heal_top_item_paths(&state, &mut items);
     Ok(items)
 }
 
@@ -3388,6 +3446,33 @@ pub fn listen_hour_hist(
 ) -> Result<Vec<i64>, String> {
     let db = state.listen.lock().map_err(|e| e.to_string())?;
     db.hour_hist(since).map_err(|e| e.to_string())
+}
+
+/// 年度报告聚合：`since`/`until` 为 Unix 毫秒（前端按本地年界计算，含下界不含上界）。
+#[tauri::command]
+pub fn listen_annual_report(
+    state: State<'_, AppState>,
+    since: i64,
+    until: i64,
+) -> Result<AnnualReport, String> {
+    if until <= since {
+        return Err("时间范围无效".into());
+    }
+    let mut report = {
+        let db = state.listen.lock().map_err(|e| e.to_string())?;
+        db.annual(since, until, 5, 5, 3)
+            .map_err(|e| e.to_string())?
+    };
+    heal_top_item_paths(&state, &mut report.top_tracks);
+    heal_top_item_paths(&state, &mut report.top_artists);
+    Ok(report)
+}
+
+/// 有听歌记录的年份（降序）。
+#[tauri::command]
+pub fn listen_years(state: State<'_, AppState>) -> Result<Vec<ListenYear>, String> {
+    let db = state.listen.lock().map_err(|e| e.to_string())?;
+    db.years().map_err(|e| e.to_string())
 }
 
 /// 新建歌单并一次写入条目（items 可空 = 空歌单）。

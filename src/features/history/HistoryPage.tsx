@@ -1,14 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isNil } from "../../lib/nil";
 import { friendlyErr } from "../../lib/errors";
-import { Clock3, Headphones, ListMusic, Music2, Play, RefreshCw, UserRound } from "lucide-react";
+import {
+  Clock3,
+  Headphones,
+  ListMusic,
+  Music2,
+  Play,
+  RefreshCw,
+  Sparkles,
+  UserRound,
+} from "lucide-react";
 
 import { TopBar } from "../../components/TopBar";
 import { api } from "../../lib/api";
+import { alertError, alertText } from "../../lib/dialog";
 import { matchKey } from "../../lib/textNorm";
-import type { ListenEvent, ListenSummary, QueueItem, TopListenItem } from "../../lib/types";
+import type { ListenEvent, ListenSummary, ListenYear, QueueItem, TopListenItem } from "../../lib/types";
 import { playAllQueue, useApp } from "../../state/useApp";
 import { AlbumCover } from "../browse/AlbumCover";
+import { AnnualReportOverlay } from "./AnnualReport";
 import "./History.css";
 
 type RangeKey = "7d" | "30d" | "all";
@@ -132,6 +143,8 @@ export function HistoryPage() {
   const [hourHist, setHourHist] = useState<number[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [annual, setAnnual] = useState<{ years: ListenYear[]; initialYear: number } | null>(null);
+  const [annualLoading, setAnnualLoading] = useState(false);
   /** 请求代次：快速切换时间范围时丢弃过期响应 */
   const reloadSeqRef = useRef(0);
   const aliveRef = useRef(true);
@@ -174,6 +187,25 @@ export function HistoryPage() {
     void reload();
   }, [reload]);
 
+  async function openAnnualReport() {
+    if (annualLoading) return;
+    setAnnualLoading(true);
+    try {
+      const years = await api.listenYears();
+      if (years.length === 0) {
+        await alertText("还没有听歌记录。听满 20 秒会自动记一笔，再来看看年度报告吧。");
+        return;
+      }
+      const currentYear = new Date().getFullYear();
+      const initialYear = years.some((y) => y.year === currentYear) ? currentYear : years[0].year;
+      setAnnual({ years, initialYear });
+    } catch (e) {
+      await alertError(e);
+    } finally {
+      setAnnualLoading(false);
+    }
+  }
+
   const maxHour = Math.max(1, ...hourHist);
   const empty = !error && !loading && summary.total_plays === 0;
 
@@ -212,6 +244,15 @@ export function HistoryPage() {
                 </button>
               ))}
             </div>
+            <button
+              type="button"
+              className="btn history-annual"
+              title="年度听歌报告"
+              onClick={() => void openAnnualReport()}
+              disabled={annualLoading}
+            >
+              <Sparkles size={15} /> 年度报告
+            </button>
             <button
               type="button"
               className="btn history-refresh"
@@ -442,6 +483,13 @@ export function HistoryPage() {
           </>
         )}
       </div>
+      {annual && (
+        <AnnualReportOverlay
+          years={annual.years}
+          initialYear={annual.initialYear}
+          onClose={() => setAnnual(null)}
+        />
+      )}
     </>
   );
 }

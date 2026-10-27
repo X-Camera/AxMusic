@@ -129,6 +129,51 @@ pub struct DailyListen {
     pub total_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnualAlbum {
+    pub album: String,
+    pub artist: String,
+    pub plays: i64,
+    pub total_ms: i64,
+    /// 组内代表文件路径（取封面）
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecadePlays {
+    /// 1950 / 1960 / … / 2020；0 = 年份未知
+    pub decade: i64,
+    pub plays: i64,
+    pub total_ms: i64,
+}
+
+/// 年度报告聚合（前端按本地年界传入 since/until）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnualReport {
+    pub summary: ListenSummary,
+    pub top_tracks: Vec<TopListenItem>,
+    pub top_artists: Vec<TopListenItem>,
+    pub top_albums: Vec<AnnualAlbum>,
+    /// 本地小时分布（0–23）
+    pub hour_hist: Vec<i64>,
+    pub daily: Vec<DailyListen>,
+    pub first_event: Option<ListenEvent>,
+    pub last_event: Option<ListenEvent>,
+    /// 深夜 0–5 点的播放次数 / 时长
+    pub late_night_plays: i64,
+    pub late_night_ms: i64,
+    /// 今年第一次听的曲目数（生涯首播落在本年内）
+    pub new_tracks: i64,
+    /// 按曲目元数据年份聚合的年代分布
+    pub decades: Vec<DecadePlays>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListenYear {
+    pub year: i32,
+    pub plays: i64,
+}
+
 /// 独立听歌库。
 pub struct ListenDb {
     conn: Connection,
@@ -267,14 +312,23 @@ impl ListenDb {
         e.play_ms >= MIN_PLAY_MS
     }
 
-    /// `since=None` 表示全部。since 为 Unix 毫秒下界（含）。
+    /// 时间范围过滤：`since` 含下界、`until` 不含上界，NULL 表示不限。
+    /// 无 LIMIT 的查询绑 `?1 / ?2`；带 `LIMIT ?1` 的查询顺延为 `?2 / ?3`。
     /// 时段/按日维度按**本地时区**分桶（unixepoch 默认 UTC，差 8 小时会把下午记成早上）。
-    /// 无 LIMIT 的查询 since 绑 `?1`；带 `LIMIT ?1` 的查询 since 绑 `?2`。
-    /// None 绑 NULL 时 `COALESCE(?n, started_at)` 恒真。
-    const RANGE_SQL_1: &'static str = " AND started_at >= COALESCE(?1, started_at) ";
-    const RANGE_SQL_2: &'static str = " AND started_at >= COALESCE(?2, started_at) ";
+    const RANGE_SQL: &'static str =
+        " AND started_at >= COALESCE(?1, started_at) AND (?2 IS NULL OR started_at < ?2) ";
+    const RANGE_SQL_LIMIT: &'static str =
+        " AND started_at >= COALESCE(?2, started_at) AND (?3 IS NULL OR started_at < ?3) ";
 
     pub fn summary(&self, since_ms: Option<i64>) -> Result<ListenSummary> {
+        self.summary_range(since_ms, None)
+    }
+
+    fn summary_range(
+        &self,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<ListenSummary> {
         // unique_albums 与 top("album") 同键（album_artist|album），避免两处口径不一致
         // 去重计数过 ax_hans：简繁重复的歌手/曲目/专辑按一个计
         let sql = format!(
@@ -284,10 +338,10 @@ impl ListenDb {
                     COUNT(DISTINCT ax_hans(lower(trim(album_artist))) || '|' || ax_hans(lower(trim(album))))
              FROM play_events WHERE 1=1 {yf}",
             id = identity_sql(),
-            yf = Self::RANGE_SQL_1
+            yf = Self::RANGE_SQL
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let row = stmt.query_row(params![since_ms], |r| {
+        let row = stmt.query_row(params![since_ms, until_ms], |r| {
             Ok(ListenSummary {
                 total_plays: r.get(0)?,
                 total_ms: r.get(1)?,
@@ -308,8 +362,18 @@ impl ListenDb {
         limit: i64,
         since_ms: Option<i64>,
     ) -> Result<Vec<TopListenItem>> {
+        self.top_range(kind, limit, since_ms, None)
+    }
+
+    fn top_range(
+        &self,
+        kind: &str,
+        limit: i64,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<Vec<TopListenItem>> {
         let limit = limit.clamp(1, 500);
-        let yf = Self::RANGE_SQL_2;
+        let yf = Self::RANGE_SQL_LIMIT;
         let id = identity_sql();
         let key_expr = match kind {
             "artist" => "ax_hans(lower(trim(artist)))",
@@ -337,7 +401,7 @@ impl ListenDb {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt
-            .query_map(params![limit, since_ms], |r| {
+            .query_map(params![limit, since_ms, until_ms], |r| {
                 Ok(TopListenItem {
                     key: r.get::<_, String>(0)?,
                     title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -356,7 +420,7 @@ impl ListenDb {
             if item.path.is_empty() || Path::new(&item.path).is_file() {
                 continue;
             }
-            if let Some(live) = self.live_rep_path(key_expr, &item.key, since_ms)? {
+            if let Some(live) = self.live_rep_path(key_expr, &item.key, since_ms, until_ms)? {
                 item.path = live;
             }
         }
@@ -369,16 +433,17 @@ impl ListenDb {
         key_expr: &str,
         key: &str,
         since_ms: Option<i64>,
+        until_ms: Option<i64>,
     ) -> Result<Option<String>> {
         let sql = format!(
             "SELECT path FROM play_events
              WHERE {key_expr} = ?1 {yf}
              ORDER BY started_at DESC, id DESC",
             key_expr = key_expr,
-            yf = Self::RANGE_SQL_2
+            yf = Self::RANGE_SQL_LIMIT
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = stmt.query(params![key, since_ms])?;
+        let mut rows = stmt.query(params![key, since_ms, until_ms])?;
         while let Some(row) = rows.next()? {
             let p: String = row.get(0)?;
             if !p.is_empty() && Path::new(&p).is_file() {
@@ -389,8 +454,17 @@ impl ListenDb {
     }
 
     pub fn recent(&self, limit: i64, since_ms: Option<i64>) -> Result<Vec<ListenEvent>> {
+        self.recent_range(limit, since_ms, None)
+    }
+
+    fn recent_range(
+        &self,
+        limit: i64,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<Vec<ListenEvent>> {
         let limit = limit.clamp(1, 500);
-        let yf = Self::RANGE_SQL_2;
+        let yf = Self::RANGE_SQL_LIMIT;
         let sql = format!(
             "SELECT id, started_at, ended_at, play_ms, track_duration_ms,
                     path, title, artist, album, album_artist, year, track_no,
@@ -403,7 +477,7 @@ impl ListenDb {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![limit, since_ms], map_event)?
+            .query_map(params![limit, since_ms, until_ms], map_event)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -527,7 +601,15 @@ impl ListenDb {
 
     /// 按日听歌量（本地日切），用于趋势/热力。
     pub fn daily(&self, since_ms: Option<i64>) -> Result<Vec<DailyListen>> {
-        let yf = Self::RANGE_SQL_1;
+        self.daily_range(since_ms, None)
+    }
+
+    fn daily_range(
+        &self,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<Vec<DailyListen>> {
+        let yf = Self::RANGE_SQL;
         let sql = format!(
             "SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch', 'localtime') AS d,
                     COUNT(*) AS plays,
@@ -540,7 +622,7 @@ impl ListenDb {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![since_ms], |r| {
+            .query_map(params![since_ms, until_ms], |r| {
                 Ok(DailyListen {
                     date: r.get(0)?,
                     plays: r.get(1)?,
@@ -553,7 +635,15 @@ impl ListenDb {
 
     /// 时段分布（0–23，本地小时），年报「几点听歌」。
     pub fn hour_hist(&self, since_ms: Option<i64>) -> Result<Vec<i64>> {
-        let yf = Self::RANGE_SQL_1;
+        self.hour_hist_range(since_ms, None)
+    }
+
+    fn hour_hist_range(
+        &self,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<Vec<i64>> {
+        let yf = Self::RANGE_SQL;
         let sql = format!(
             "SELECT CAST(strftime('%H', started_at / 1000, 'unixepoch', 'localtime') AS INTEGER) AS h,
                     COUNT(*) AS plays
@@ -564,7 +654,7 @@ impl ListenDb {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut hist = vec![0i64; 24];
-        let mut rows = stmt.query(params![since_ms])?;
+        let mut rows = stmt.query(params![since_ms, until_ms])?;
         while let Some(row) = rows.next()? {
             let h: i64 = row.get(0)?;
             let n: i64 = row.get(1)?;
@@ -573,6 +663,184 @@ impl ListenDb {
             }
         }
         Ok(hist)
+    }
+
+    /// 年度报告聚合：`since/until` 由前端按本地年界计算（含下界、不含上界）。
+    pub fn annual(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        track_limit: i64,
+        artist_limit: i64,
+        album_limit: i64,
+    ) -> Result<AnnualReport> {
+        let (late_night_plays, late_night_ms) = self.late_night(since_ms, until_ms)?;
+        Ok(AnnualReport {
+            summary: self.summary_range(Some(since_ms), Some(until_ms))?,
+            top_tracks: self.top_range("track", track_limit, Some(since_ms), Some(until_ms))?,
+            top_artists: self.top_range("artist", artist_limit, Some(since_ms), Some(until_ms))?,
+            top_albums: self.top_albums(since_ms, until_ms, album_limit)?,
+            hour_hist: self.hour_hist_range(Some(since_ms), Some(until_ms))?,
+            daily: self.daily_range(Some(since_ms), Some(until_ms))?,
+            first_event: self.edge_event(since_ms, until_ms, true)?,
+            last_event: self.edge_event(since_ms, until_ms, false)?,
+            late_night_plays,
+            late_night_ms,
+            new_tracks: self.new_tracks_in(since_ms, until_ms)?,
+            decades: self.decades_in(since_ms, until_ms)?,
+        })
+    }
+
+    /// 年度专辑榜：专辑名 + 专辑艺人（空则退回曲目歌手），只统计有专辑名的记录。
+    fn top_albums(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<AnnualAlbum>> {
+        let limit = limit.clamp(1, 50);
+        let key_expr = "ax_hans(lower(trim(COALESCE(NULLIF(album_artist, ''), artist)))) || '|' || ax_hans(lower(trim(album)))";
+        let sql = format!(
+            "SELECT {key_expr} AS k,
+                    ax_hans(MAX(album)) AS album,
+                    ax_hans(COALESCE(MAX(NULLIF(album_artist, '')), MAX(artist))) AS artist,
+                    COUNT(*) AS plays,
+                    COALESCE(SUM(play_ms), 0) AS total_ms,
+                    COALESCE(MAX(path), '') AS path
+             FROM play_events
+             WHERE trim(album) <> ''
+               AND started_at >= ?2 AND started_at < ?3
+             GROUP BY k
+             ORDER BY total_ms DESC, plays DESC
+             LIMIT ?1",
+            key_expr = key_expr
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows: Vec<(AnnualAlbum, String)> = stmt
+            .query_map(params![limit, since_ms, until_ms], |r| {
+                Ok((
+                    AnnualAlbum {
+                        album: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        artist: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        plays: r.get(3)?,
+                        total_ms: r.get(4)?,
+                        path: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    },
+                    r.get::<_, String>(0)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        // 与 top() 同口径：组内路径失效时优先取仍存活的代表文件（封面不扑空）
+        for (item, key) in rows.iter_mut() {
+            if item.path.is_empty() || Path::new(&item.path).is_file() {
+                continue;
+            }
+            if let Some(live) =
+                self.live_rep_path(key_expr, key, Some(since_ms), Some(until_ms))?
+            {
+                item.path = live;
+            }
+        }
+        Ok(rows.into_iter().map(|(item, _)| item).collect())
+    }
+
+    /// 年内第一条 / 最后一条记录（首尾曲页）。
+    fn edge_event(&self, since_ms: i64, until_ms: i64, first: bool) -> Result<Option<ListenEvent>> {
+        let dir = if first { "ASC" } else { "DESC" };
+        let sql = format!(
+            "SELECT id, started_at, ended_at, play_ms, track_duration_ms,
+                    path, title, artist, album, album_artist, year, track_no,
+                    mb_recording_mbid, catalog_id, source, end_reason
+             FROM play_events
+             WHERE started_at >= ?1 AND started_at < ?2
+             ORDER BY started_at {dir}, id {dir}
+             LIMIT 1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![since_ms, until_ms])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(map_event(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 深夜（本地 0–5 点）播放次数与时长。
+    fn late_night(&self, since_ms: i64, until_ms: i64) -> Result<(i64, i64)> {
+        let row = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(play_ms), 0)
+             FROM play_events
+             WHERE started_at >= ?1 AND started_at < ?2
+               AND CAST(strftime('%H', started_at / 1000, 'unixepoch', 'localtime') AS INTEGER) < 5",
+            params![since_ms, until_ms],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(row)
+    }
+
+    /// 生涯首播落在本时间范围内的曲目数（「今年第一次听」）。
+    fn new_tracks_in(&self, since_ms: i64, until_ms: i64) -> Result<i64> {
+        let sql = format!(
+            "SELECT COUNT(*) FROM (
+                SELECT {id} AS k, MIN(started_at) AS first_ms
+                FROM play_events
+                GROUP BY k
+             ) WHERE first_ms >= ?1 AND first_ms < ?2",
+            id = identity_sql()
+        );
+        let n: i64 = self
+            .conn
+            .query_row(&sql, params![since_ms, until_ms], |r| r.get(0))?;
+        Ok(n)
+    }
+
+    /// 按曲目元数据年份聚合年代（0 = 年份未知或不是四位数年份）。
+    fn decades_in(&self, since_ms: i64, until_ms: i64) -> Result<Vec<DecadePlays>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT CASE WHEN y BETWEEN 1900 AND 2099 THEN (y / 10) * 10 ELSE 0 END AS d,
+                    COUNT(*) AS plays,
+                    COALESCE(SUM(play_ms), 0) AS total_ms
+             FROM (
+                SELECT CAST(substr(trim(year), 1, 4) AS INTEGER) AS y, play_ms
+                FROM play_events
+                WHERE started_at >= ?1 AND started_at < ?2
+             )
+             GROUP BY d
+             ORDER BY d",
+        )?;
+        let rows = stmt
+            .query_map(params![since_ms, until_ms], |r| {
+                Ok(DecadePlays {
+                    decade: r.get(0)?,
+                    plays: r.get(1)?,
+                    total_ms: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 有听歌记录的年份（降序）+ 播放次数，用作年度报告年份选择。
+    pub fn years(&self) -> Result<Vec<ListenYear>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT CAST(strftime('%Y', started_at / 1000, 'unixepoch', 'localtime') AS INTEGER) AS y,
+                    COUNT(*)
+             FROM play_events
+             WHERE started_at > 0
+             GROUP BY y
+             ORDER BY y DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ListenYear {
+                    year: r.get(0)?,
+                    plays: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|y| (1970..=2200).contains(&y.year))
+            .collect())
     }
 }
 
@@ -673,6 +941,29 @@ impl ListenHub {
 
     pub fn hour_hist(&self, since_ms: Option<i64>) -> Result<Vec<i64>> {
         self.merged_view()?.hour_hist(since_ms)
+    }
+
+    /// 年度报告聚合（双库合并去重后计算）。
+    pub fn annual(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        track_limit: i64,
+        artist_limit: i64,
+        album_limit: i64,
+    ) -> Result<AnnualReport> {
+        self.merged_view()?.annual(
+            since_ms,
+            until_ms,
+            track_limit,
+            artist_limit,
+            album_limit,
+        )
+    }
+
+    /// 有听歌记录的年份列表（双库合并）。
+    pub fn years(&self) -> Result<Vec<ListenYear>> {
+        self.merged_view()?.years()
     }
 
     /// 任一库已有该事件即视为重复（导入去重）。
@@ -1233,5 +1524,89 @@ mod tests {
         assert_eq!(top2[0].path, missing.to_string_lossy().to_string());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 年度报告只统计 [since, until) 区间；首尾曲按时间取边界内记录
+    #[test]
+    fn annual_respects_half_open_range() {
+        let db = ListenDb::open_in_memory().unwrap();
+        let events = [
+            ("a", 999_000i64, "2001", 100_000u64),
+            ("b", 1_000_000, "2004", 100_000),
+            ("c", 1_999_999, "1999", 100_000),
+            ("d", 2_000_000, "2020", 100_000),
+        ];
+        for (title, started, year, play_ms) in events {
+            let mut p = pending(play_ms, 180_000);
+            p.path = format!(r"D:\{title}.flac");
+            p.started_at_ms = started as u64;
+            p.ended_at_ms = started as u64 + play_ms;
+            p.meta.title = title.into();
+            p.meta.artist = "art".into();
+            p.meta.album = "alb".into();
+            p.meta.year = year.into();
+            db.insert_event(&p, EndReason::Natural).unwrap();
+        }
+
+        let r = db.annual(1_000_000, 2_000_000, 5, 5, 3).unwrap();
+        assert_eq!(r.summary.total_plays, 2, "边界：含下界、不含上界");
+        assert_eq!(r.top_tracks.len(), 2);
+        assert_eq!(r.top_albums.len(), 1);
+        assert_eq!(r.top_albums[0].plays, 2);
+        assert_eq!(r.first_event.as_ref().unwrap().title, "b");
+        assert_eq!(r.last_event.as_ref().unwrap().title, "c");
+        assert_eq!(r.new_tracks, 2, "a 首次听在区间外、d 不在区间内");
+        assert_eq!(r.hour_hist.len(), 24);
+        assert_eq!(r.daily.iter().map(|d| d.plays).sum::<i64>(), 2);
+        // 年代：b=2000 年代、c=1990 年代各一笔
+        let decades: Vec<(i64, i64)> = r.decades.iter().map(|d| (d.decade, d.plays)).collect();
+        assert_eq!(decades, vec![(1990, 1), (2000, 1)]);
+
+        // since 早于全部：全部 4 条；until 早于全部：0 条
+        assert_eq!(db.annual(0, i64::MAX, 5, 5, 3).unwrap().summary.total_plays, 4);
+        assert_eq!(db.annual(0, 1, 5, 5, 3).unwrap().summary.total_plays, 0);
+    }
+
+    /// 年份列表：当前年出现在第一位（按年降序）
+    #[test]
+    fn years_lists_years_with_plays() {
+        let db = ListenDb::open_in_memory().unwrap();
+        let mut p = pending(30_000, 180_000);
+        p.started_at_ms = now_unix_ms();
+        p.ended_at_ms = p.started_at_ms + 30_000;
+        p.meta.title = "t".into();
+        db.insert_event(&p, EndReason::Natural).unwrap();
+
+        let expected: i32 = db
+            .conn
+            .query_row(
+                "SELECT CAST(strftime('%Y', 'now', 'localtime') AS INTEGER)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let years = db.years().unwrap();
+        assert_eq!(years[0].year, expected);
+        assert_eq!(years[0].plays, 1);
+    }
+
+    /// 年度报告双库合并：两库同键事件只计一次
+    #[test]
+    fn hub_annual_merges_stores() {
+        let app = ListenDb::open_in_memory().unwrap();
+        let lib = ListenDb::open_in_memory().unwrap();
+        let mut p = pending(30_000, 180_000);
+        p.started_at_ms = 1_000_000;
+        p.ended_at_ms = 1_030_000;
+        p.path = r"D:\a.flac".into();
+        p.meta.title = "a".into();
+        p.meta.artist = "x".into();
+        app.insert_event(&p, EndReason::Natural).unwrap();
+        lib.insert_event(&p, EndReason::Natural).unwrap();
+
+        let hub = ListenHub::from_parts(app, Some(lib));
+        let r = hub.annual(0, 2_000_000, 5, 5, 3).unwrap();
+        assert_eq!(r.summary.total_plays, 1);
+        assert_eq!(hub.years().unwrap().len(), 1);
     }
 }

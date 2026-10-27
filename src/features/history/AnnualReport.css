@@ -1,0 +1,467 @@
+/* 年度报告：沉浸式全屏暗色层（自成一体的海报场景，不跟界面明暗）。
+   皮肤只贡献 accent；其余深色底为报告专用，不属于界面表面色。 */
+.annual-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  color: #eef2f8;
+  background: radial-gradient(120% 80% at 50% -10%, #171c29 0%, #0a0c12 52%, #05060a 100%);
+  animation: annual-fade 200ms var(--ease-out);
+}
+
+.annual-overlay::before {
+  content: "";
+  position: absolute;
+  inset: -20%;
+  pointer-events: none;
+  background: radial-gradient(36% 32% at 50% 10%, var(--accent-glow) 0%, transparent 72%);
+  opacity: 0.45;
+}
+
+.annual-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 3;
+  height: 62px;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.annual-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.66);
+  white-space: nowrap;
+}
+
+.annual-brand-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 12px var(--accent-glow);
+}
+
+.annual-years {
+  display: flex;
+  gap: 6px;
+  margin-left: 4px;
+}
+
+.annual-year {
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: transparent;
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  transition: background var(--dur) var(--ease-out), color var(--dur) var(--ease-out),
+    border-color var(--dur) var(--ease-out);
+}
+
+.annual-year:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.annual-year.active {
+  background: var(--accent-solid);
+  border-color: transparent;
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.annual-year:disabled,
+.annual-close:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.annual-close {
+  margin-left: auto;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.82);
+  transition: background var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
+}
+
+.annual-close:hover {
+  background: rgba(255, 255, 255, 0.15);
+  color: #fff;
+}
+
+.annual-stage {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.annual-frame {
+  position: relative;
+  height: min(calc(100vh - 168px), calc((100vw - 200px) * 1.7778));
+  aspect-ratio: 9 / 16;
+  border-radius: 18px;
+  overflow: hidden;
+  background: #0a0d13;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.08),
+    0 0 90px rgba(var(--accent-rgb), 0.16);
+}
+
+.annual-frame canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.annual-frame.loading canvas {
+  opacity: 0.3;
+}
+
+.annual-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 0 30px;
+  text-align: center;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.7);
+  background: rgba(6, 8, 12, 0.55);
+}
+
+.annual-spin {
+  color: var(--accent);
+  animation: annual-spin 900ms linear infinite;
+}
+
+.annual-error {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.6;
+  color: rgba(255, 255, 255, 0.75);
+  background: rgba(6, 8, 12, 0.65);
+}
+
+.annual-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 3;
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.8);
+  transition: background var(--dur) var(--ease-out), color var(--dur) var(--ease-out),
+    opacity var(--dur) var(--ease-out);
+}
+
+.annual-nav:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+.annual-nav:disabled {
+  opacity: 0.22;
+  cursor: default;
+}
+
+.annual-nav-prev {
+  left: 22px;
+}
+
+.annual-nav-next {
+  right: 22px;
+}
+
+.annual-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  height: 78px;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.annual-save-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.annual-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition: background var(--dur) var(--ease-out), color var(--dur) var(--ease-out),
+    opacity var(--dur) var(--ease-out);
+}
+
+.annual-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  color: #fff;
+}
+
+.annual-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.annual-btn.primary {
+  background: var(--accent-solid);
+  border-color: transparent;
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.annual-btn.primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  color: var(--on-accent);
+}
+
+.annual-dots {
+  position: absolute;
+  left: 50%;
+  bottom: 31px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.annual-dot {
+  width: 6px;
+  height: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.22);
+  transition: width 200ms var(--ease-out), background 200ms var(--ease-out);
+}
+
+.annual-dot:hover {
+  background: rgba(255, 255, 255, 0.45);
+}
+
+.annual-dot.active {
+  width: 20px;
+  background: var(--accent);
+}
+
+.annual-page-label {
+  margin-left: auto;
+  min-width: 112px;
+  text-align: right;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.42);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.annual-finish {
+  position: absolute;
+  left: 50%;
+  bottom: 96px;
+  z-index: 3;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(18, 22, 30, 0.92);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  white-space: nowrap;
+  animation: annual-up 220ms var(--ease-out);
+}
+
+.annual-finish-text {
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.annual-finish-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 12.5px;
+  transition: background var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
+}
+
+.annual-finish-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+.annual-finish-btn.accent {
+  border-color: transparent;
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent);
+}
+
+.annual-finish-btn.accent:hover {
+  background: var(--accent-solid);
+  color: var(--on-accent);
+}
+
+.annual-summary-saved {
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--accent);
+}
+
+.annual-saved {
+  position: absolute;
+  left: 50%;
+  bottom: 96px;
+  z-index: 4;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(18, 22, 30, 0.95);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.85);
+  white-space: nowrap;
+  animation: annual-up 220ms var(--ease-out);
+}
+
+/* 末页同时有「重新观看 / 总结图」时，保存提示上移一层 */
+.annual-saved.above-finish {
+  bottom: 152px;
+}
+
+.annual-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-size: 12.5px;
+}
+
+.annual-link:hover {
+  text-decoration: underline;
+}
+
+@keyframes annual-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes annual-up {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@keyframes annual-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 1080px) {
+  .annual-nav {
+    display: none;
+  }
+
+  .annual-page-label {
+    display: none;
+  }
+
+  .annual-dots {
+    bottom: 30px;
+  }
+
+  /* 侧边翻页按钮隐藏后，海报可用宽度放宽 */
+  .annual-frame {
+    height: min(calc(100vh - 156px), calc((100vw - 48px) * 1.7778));
+  }
+}
+
+@media (max-width: 760px) {
+  .annual-btn {
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .annual-save-group {
+    gap: 6px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .annual-overlay,
+  .annual-finish,
+  .annual-saved {
+    animation: none;
+  }
+}

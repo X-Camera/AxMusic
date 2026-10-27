@@ -449,6 +449,46 @@ export interface DailyListen {
   total_ms: number;
 }
 
+export interface AnnualAlbum {
+  album: string;
+  artist: string;
+  plays: number;
+  total_ms: number;
+  /** 组内代表文件路径（取封面） */
+  path: string;
+}
+
+export interface DecadePlays {
+  /** 1950 / 1960 / … / 2020；0 = 年份未知 */
+  decade: number;
+  plays: number;
+  total_ms: number;
+}
+
+/** 年度报告聚合（后端按前端传入的本地年界统计） */
+export interface AnnualReport {
+  summary: ListenSummary;
+  top_tracks: TopListenItem[];
+  top_artists: TopListenItem[];
+  top_albums: AnnualAlbum[];
+  /** 本地小时分布（0–23） */
+  hour_hist: number[];
+  daily: DailyListen[];
+  first_event: ListenEvent | null;
+  last_event: ListenEvent | null;
+  /** 深夜 0–5 点 */
+  late_night_plays: number;
+  late_night_ms: number;
+  /** 今年第一次听的曲目数（生涯首播落在本年内） */
+  new_tracks: number;
+  decades: DecadePlays[];
+}
+
+export interface ListenYear {
+  year: number;
+  plays: number;
+}
+
 export interface ScrapeCandidate {
   id: string;
   kind: string;

@@ -319,6 +319,21 @@ export const api = {
     invoke<import("./types").DailyListen[]>("listen_daily", { since: since ?? null }),
   listenHourHist: (since?: number) =>
     invoke<number[]>("listen_hour_hist", { since: since ?? null }),
+  /** 有听歌记录的年份（降序） */
+  listenYears: () => invoke<import("./types").ListenYear[]>("listen_years"),
+  /** 年度报告：since/until 为本地年界（Unix 毫秒，含下界不含上界） */
+  listenAnnual: (since: number, until: number) =>
+    invoke<import("./types").AnnualReport>("listen_annual_report", { since, until }),
+
+  /** 报告用大封面（默认 640px，缓存于 `<库>/covers/.thumbs/`） */
+  trackCoverImage: (path: string, maxEdge?: number) =>
+    invoke<string | null>("track_cover_image", {
+      path,
+      maxEdge: maxEdge ?? null,
+    }),
+  /** 保存前端生成的 PNG（仅接受 .png 路径） */
+  savePngFile: (path: string, data: string) =>
+    invoke<string>("save_png_file", { path, data }),
 };
 
 export function formatTime(ms: number): string {
