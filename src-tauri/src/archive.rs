@@ -1,7 +1,7 @@
 //! 归档状态检查与规范化 + 库根杂项扫描。
 //!
 //! 歌曲规范：`<库根>/archived/{artist}[/{年份} - {专辑}]/{artist} - {title}{version}.{ext}`
-//! （专辑层为歌手级可选开关；默认只到歌手目录）
+//! （专辑层为歌手级可选开关；缺年份时不建专辑层，直接放歌手目录）
 //! 歌词规范：`<库根>/lrc/{artist} - {title}{version}.lrc`（version 与音频一致）
 //! 库根白名单外的直接子项视为杂项，整理进 `Unarchived/`。
 //!
@@ -134,17 +134,19 @@ pub fn expected_song_filename(
     format!("{}.{}", expected_stem(artist, title, version), ext)
 }
 
-/// 专辑子文件夹名：`{年份} - {专辑}`；年份/专辑空值分别回退 Unknown Year / Unknown Album。
-/// 整段过 `sanitize_segment`（非法字符、保留名、首尾空白/点）。
-fn album_dir_name(year: &str, album: &str) -> String {
+/// 专辑子文件夹名：`{年份} - {专辑}`；年份为空返回 None（缺年份时不建专辑层），
+/// 专辑为空回退 `Unknown Album`。整段过 `sanitize_segment`。
+fn album_dir_name(year: &str, album: &str) -> Option<String> {
     let year = year.trim();
+    if year.is_empty() {
+        return None;
+    }
     let album = album.trim();
-    let year = if year.is_empty() { "Unknown Year" } else { year };
     let album = if album.is_empty() { "Unknown Album" } else { album };
-    scanner::sanitize_segment(&format!("{year} - {album}"))
+    Some(scanner::sanitize_segment(&format!("{year} - {album}")))
 }
 
-/// 歌曲目标目录：`archived/{artist}/`，按专辑归档时再进一层 `{年份} - {专辑}/`。
+/// 歌曲目标目录：`archived/{artist}/`，按专辑归档且年份非空时再进一层 `{年份} - {专辑}/`。
 fn expected_song_dir(
     library_root: &Path,
     artist: &str,
@@ -153,10 +155,12 @@ fn expected_song_dir(
     album: &str,
 ) -> PathBuf {
     let dir = paths::library_archived_dir(library_root).join(norm_artist(artist));
-    if by_album {
-        dir.join(album_dir_name(year, album))
-    } else {
-        dir
+    if !by_album {
+        return dir;
+    }
+    match album_dir_name(year, album) {
+        Some(name) => dir.join(name),
+        None => dir,
     }
 }
 
@@ -403,13 +407,23 @@ fn trad_field_changes(track: &TrackRow) -> Vec<crate::scraper::FieldChange> {
 
 /// 检查单曲归档状态（歌曲文件 + 外挂歌词 + 繁体提示）。
 /// **归档要求仅已关联 catalog 的曲目**；未关联不报位置/命名问题（前端提示先刮削）。
-/// 繁体提示（`trad_chars`）与关联无关，未关联也查。
+/// 繁体提示（`trad_chars`）与缺年份提示（`missing_year`）与关联无关，未关联也查。
 /// 歌词仅在有外挂歌词时查。
 pub fn check_track(library_root: &Path, track: &TrackRow) -> ArchiveStatus {
     let mut issues = vec![];
     // 繁体提示：文件名 + 文本字段，任意曲目都查
     if let Some(issue) = traditional_issue(track) {
         issues.push(issue);
+    }
+    // 歌手按专辑归档但缺年份：不建专辑层、直接放歌手目录，提示补年份（可选，不影响规范判定）
+    if track.archive_by_album && track.year.trim().is_empty() {
+        issues.push(ArchiveIssue {
+            kind: "missing_year".into(),
+            message: "缺少年份信息，归档时直接放在歌手目录；建议先补年份".into(),
+            current: String::new(),
+            expected: String::new(),
+            optional: true,
+        });
     }
     if track.catalog_id.is_none() {
         return ArchiveStatus {
@@ -978,9 +992,65 @@ mod tests {
 
     #[test]
     fn album_dir_name_fallbacks_and_sanitize() {
-        assert_eq!(album_dir_name("2003", "叶惠美"), "2003 - 叶惠美");
-        assert_eq!(album_dir_name("", ""), "Unknown Year - Unknown Album");
-        assert_eq!(album_dir_name("2003", "a/b:c"), "2003 - a_b_c");
+        assert_eq!(album_dir_name("2003", "叶惠美").as_deref(), Some("2003 - 叶惠美"));
+        assert_eq!(album_dir_name("", "叶惠美"), None);
+        assert_eq!(
+            album_dir_name("2003", "").as_deref(),
+            Some("2003 - Unknown Album")
+        );
+        assert_eq!(
+            album_dir_name("2003", "a/b:c").as_deref(),
+            Some("2003 - a_b_c")
+        );
+    }
+
+    #[test]
+    fn missing_year_stays_in_artist_dir() {
+        let dir = fresh_dir("album-no-year");
+        let artist_dir = dir.join("archived").join("周杰伦");
+        std::fs::create_dir_all(&artist_dir).unwrap();
+        let audio = artist_dir.join("周杰伦 - 晴天.flac");
+        std::fs::write(&audio, b"a").unwrap();
+
+        let mut track = track_at(&audio, "晴天", "周杰伦");
+        track.album = "叶惠美".into();
+        track.archive_by_album = true; // year 为空
+
+        // 缺年份：不建 `Unknown Year - 叶惠美` 层，直接放歌手目录
+        let expected = expected_song_path(&dir, &track);
+        assert!(path_eq(&expected, &audio), "{}", expected.display());
+        let status = check_track(&dir, &track);
+        assert!(
+            !status.issues.iter().any(|i| i.kind == "song_location"),
+            "缺年份直接放歌手目录应算规范: {:?}",
+            status.issues
+        );
+        let issue = status
+            .issues
+            .iter()
+            .find(|i| i.kind == "missing_year")
+            .expect("应提示缺少年份信息");
+        assert!(issue.optional, "缺年份是提示，不影响规范判定: {issue:?}");
+        assert!(status.ok, "仅缺年份提示时仍算规范: {:?}", status.issues);
+
+        // 当前在专辑目录里 → 报位置不规范，整理后回到歌手目录
+        let album_dir = artist_dir.join("Unknown Year - 叶惠美");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let moved = album_dir.join("周杰伦 - 晴天.flac");
+        std::fs::rename(&audio, &moved).unwrap();
+        track.path = moved.to_string_lossy().into();
+        let status = check_track(&dir, &track);
+        assert!(
+            status.issues.iter().any(|i| i.kind == "song_location"),
+            "在专辑目录里应报位置不规范: {:?}",
+            status.issues
+        );
+        let fixed = normalize_issue(&dir, &track, "song_location").unwrap();
+        let back = fixed.song_path.unwrap();
+        assert!(path_eq(Path::new(&back), &audio), "{back}");
+        assert!(audio.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

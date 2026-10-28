@@ -244,7 +244,7 @@ export function TrackTable({
             格式
           </SortTh>
           <th title="歌词：嵌=标签内，挂=外挂 .lrc（绿=有）">歌词</th>
-          <th title="归档状态：已关联 catalog 才检查规范；「繁」= 文件名/字段含繁体字符（选中后右栏可替换为简体）">归档</th>
+          <th title="归档状态：已关联 catalog 才检查规范；「繁」= 文件名/字段含繁体字符（选中后右栏可替换为简体）；「年」= 按专辑归档但缺年份（直接放歌手目录）">归档</th>
         </tr>
       </thead>
       <tbody>
@@ -339,6 +339,8 @@ export function TrackTable({
                   const arch = archiveMap?.[t.id];
                   const trad = arch?.issues.some((i) => i.kind === "trad_chars") ?? false;
                   const tradTip = "文件名/字段含繁体字符，选中后右栏「替换为简体」";
+                  const yearMissing = arch?.issues.some((i) => i.kind === "missing_year") ?? false;
+                  const yearTip = "按专辑归档但缺少年份，归档时直接放在歌手目录；建议先补年份";
                   if (isNil(t.catalog_id)) {
                     // 未关联：不做归档要求，只提示繁体
                     return trad ? (
@@ -357,6 +359,11 @@ export function TrackTable({
                       {trad && (
                         <span className="trad-mini" title={tradTip}>
                           繁
+                        </span>
+                      )}
+                      {yearMissing && (
+                        <span className="year-mini" title={yearTip}>
+                          年
                         </span>
                       )}
                       {arch.ok ? (

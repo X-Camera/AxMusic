@@ -3109,6 +3109,28 @@ pub async fn cover_apply(
     Ok(format!("data:image/jpeg;base64,{}", B64.encode(bytes)))
 }
 
+/// 删除一条 catalog 刮削记录：引用它的曲目解除关联；不改音频文件。
+/// 返回解除关联的曲目数。
+#[tauri::command]
+pub fn catalog_delete(state: State<'_, AppState>, catalog_id: i64) -> Result<usize, String> {
+    let guard = require_db(&state)?;
+    let db = db_ref(&guard)?;
+    db.delete_catalog(catalog_id).map_err(|e| e.to_string())
+}
+
+/// 删除整张专辑的本地刮削记录（同一 source + release 的全部行），并解除曲目关联。
+/// 单曲刮削没有发行 id，不能整张删除。
+#[tauri::command]
+pub fn catalog_delete_release(
+    state: State<'_, AppState>,
+    catalog_id: i64,
+) -> Result<crate::library::CatalogDeleteResult, String> {
+    let guard = require_db(&state)?;
+    let db = db_ref(&guard)?;
+    db.delete_catalog_release(catalog_id)
+        .map_err(|e| e.to_string())
+}
+
 /// Try to link a track to an existing catalog row (mbid / title+artist+album).
 #[tauri::command]
 pub fn catalog_match_one(

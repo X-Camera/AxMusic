@@ -181,7 +181,8 @@
 }
 
 /* 繁体提示小标签：文件名/字段含繁体字符（右栏可替换为简体） */
-.trad-mini {
+.trad-mini,
+.year-mini {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -197,7 +198,10 @@
 }
 
 .trad-mini + .cell-ok,
-.trad-mini + .cell-warn {
+.trad-mini + .cell-warn,
+.trad-mini + .year-mini,
+.year-mini + .cell-ok,
+.year-mini + .cell-warn {
   margin-left: 3px;
 }
 

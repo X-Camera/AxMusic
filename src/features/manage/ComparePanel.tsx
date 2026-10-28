@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isNil, notNil } from "../../lib/nil";
 import { friendlyErr } from "../../lib/errors";
 import { confirmText } from "../../lib/dialog";
-import { FileInput, FolderCheck, FolderOpen, ImagePlus, Languages, Loader2, RefreshCw, Search, Gauge } from "lucide-react";
+import { FileInput, FolderCheck, FolderOpen, ImagePlus, Languages, Loader2, RefreshCw, Search, Gauge, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
 import type {
   ArchiveStatus,
@@ -103,6 +103,8 @@ export function ComparePanel({
   const [byAlbum, setByAlbum] = useState(false);
   const [togglingAlbum, setTogglingAlbum] = useState(false);
   const [normalizing, setNormalizing] = useState<string | null>(null);
+  const [deletingCatId, setDeletingCatId] = useState<number | null>(null);
+  const [deletingRelease, setDeletingRelease] = useState(false);
   const [rgScan, setRgScan] = useState<ReplayGainScan | null>(null);
   const [rgTags, setRgTags] = useState<ReplayGainTags | null>(null);
   const [scanningRg, setScanningRg] = useState(false);
@@ -110,7 +112,14 @@ export function ComparePanel({
 
   /** 任一写操作在途即锁住全部写按钮：它们最终都写同一个音频文件，并发会相互覆盖 */
   const writing =
-    writingField !== null || writingCover || writingTags || normalizing !== null || writingRg || togglingAlbum;
+    writingField !== null ||
+    writingCover ||
+    writingTags ||
+    normalizing !== null ||
+    writingRg ||
+    togglingAlbum ||
+    deletingCatId !== null ||
+    deletingRelease;
 
   // onWritten 身份随父组件重渲染变化；用 ref 保持加载 effect 稳定
   const onWrittenRef = useRef(onWritten);
@@ -250,6 +259,10 @@ export function ComparePanel({
     () => archive?.issues.find((i) => i.kind === "trad_chars") ?? null,
     [archive],
   );
+  const yearIssue = useMemo(
+    () => archive?.issues.find((i) => i.kind === "missing_year") ?? null,
+    [archive],
+  );
 
   const writeField = useCallback(
     async (field: string) => {
@@ -336,6 +349,56 @@ export function ComparePanel({
     }
   }, [trackId, data, onWritten]);
 
+  /** 删除一条刮削记录：解除引用它的曲目关联；不改音频文件 */
+  const deleteCatalog = useCallback(
+    async (cat: CatalogRow) => {
+      const label = [cat.source, cat.album || cat.title, cat.year]
+        .filter((s) => s && s.trim())
+        .join(" · ");
+      const ok = await confirmText(
+        "删除刮削记录",
+        `确定删除这条 catalog 记录（${label || "未命名"}）？引用它的曲目会解除关联；不会修改音频文件，同专辑其他曲目的记录不受影响。`,
+      );
+      if (!ok) return;
+      setDeletingCatId(cat.id);
+      setError(null);
+      try {
+        const unlinked = await api.catalogDelete(cat.id);
+        onWritten(unlinked > 0 ? `已删除刮削记录，${unlinked} 首曲目解除关联` : "已删除刮削记录");
+      } catch (e) {
+        setError(friendlyErr(e));
+      } finally {
+        setDeletingCatId(null);
+      }
+    },
+    [onWritten],
+  );
+
+  /** 删除整张专辑的刮削记录：同一 source + release 的全部行，解除曲目关联；不改音频 */
+  const deleteCatalogRelease = useCallback(
+    async (cat: CatalogRow) => {
+      const label = [cat.artist, cat.album || cat.title, cat.year]
+        .filter((s) => s && s.trim())
+        .join(" · ");
+      const ok = await confirmText(
+        "删除整张专辑记录",
+        `确定删除「${label || "这张专辑"}」在本地的全部刮削记录？引用这些记录的曲目会解除关联；不会修改音频文件。`,
+      );
+      if (!ok) return;
+      setDeletingRelease(true);
+      setError(null);
+      try {
+        const r = await api.catalogDeleteRelease(cat.id);
+        onWritten(`已删除整张专辑记录（${r.deleted} 条），${r.unlinked} 首曲目解除关联`);
+      } catch (e) {
+        setError(friendlyErr(e));
+      } finally {
+        setDeletingRelease(false);
+      }
+    },
+    [onWritten],
+  );
+
   const normalizeIssue = useCallback(
     async (kind: string) => {
       setNormalizing(kind);
@@ -366,7 +429,7 @@ export function ComparePanel({
       const ok = await confirmText(
         next ? "按专辑归档（该歌手）" : "取消按专辑归档（该歌手）",
         next
-          ? `将对歌手「${artist}」的全部歌曲启用按专辑归档：整理时在歌手文件夹下再建一层「年份 - 专辑名」。已在歌手目录的歌曲需再点「整理」才会移入。确定启用？`
+          ? `将对歌手「${artist}」的全部歌曲启用按专辑归档：整理时在歌手文件夹下再建一层「年份 - 专辑名」（缺年份的歌曲直接放歌手目录）。已在歌手目录的歌曲需再点「整理」才会移入。确定启用？`
           : `将对歌手「${artist}」的全部歌曲取消按专辑归档：整理时只放到歌手文件夹。已在专辑文件夹的歌曲需再点「整理」才会移出。确定取消？`,
       );
       if (!ok) {
@@ -551,28 +614,58 @@ export function ComparePanel({
             </button>
           </div>
           {matches.length > 1 && (
-            <div className="cmp-match-list" role="listbox" aria-label="catalog 匹配候选">
+            <div className="cmp-match-list" role="group" aria-label="catalog 匹配候选">
               {matches.map((m, i) => {
                 const active = activeCatalog?.id === m.id;
                 return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    role="option"
-                    aria-selected={active}
-                    className={`cmp-match-chip${active ? " active" : ""}`}
-                    title={`${m.source} · ${m.album || "—"}${m.year ? ` · ${m.year}` : ""}`}
-                    onClick={() => setActiveCatId(m.id)}
-                  >
-                    <span className="cmp-match-n">{i + 1}</span>
-                    <span className="ellipsis">
-                      {m.title || "—"}
-                      {m.album ? ` · ${m.album}` : ""}
-                    </span>
-                  </button>
+                  <div key={m.id} className="cmp-match-row">
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      className={`cmp-match-chip${active ? " active" : ""}`}
+                      title={`${m.source} · ${m.album || "—"}${m.year ? ` · ${m.year}` : ""}`}
+                      onClick={() => setActiveCatId(m.id)}
+                    >
+                      <span className="cmp-match-n">{i + 1}</span>
+                      <span className="ellipsis">
+                        {m.title || "—"}
+                        {m.album ? ` · ${m.album}` : ""}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn cmp-match-del"
+                      title="删除这条刮削记录"
+                      aria-label={`删除第 ${i + 1} 条刮削记录`}
+                      disabled={writing}
+                      onClick={() => void deleteCatalog(m)}
+                    >
+                      {deletingCatId === m.id ? (
+                        <Loader2 size={12} className="spin" />
+                      ) : (
+                        <Trash2 size={12} />
+                      )}
+                    </button>
+                  </div>
                 );
               })}
             </div>
+          )}
+          {matches.length > 1 && activeCatalog?.release_mbid && (
+            <button
+              type="button"
+              className="cmp-album-del"
+              disabled={writing || rematching}
+              title={`删除同一发行的全部刮削记录（${activeCatalog.source} · ${activeCatalog.album || activeCatalog.title}），不改音频文件`}
+              onClick={() => void deleteCatalogRelease(activeCatalog)}
+            >
+              {deletingRelease ? (
+                <Loader2 size={11} className="spin" />
+              ) : (
+                <Trash2 size={11} />
+              )}
+              删除整张专辑记录
+            </button>
           )}
           {FIELD_GROUPS.map((group, gi) => {
             const items = group
@@ -610,7 +703,7 @@ export function ComparePanel({
           })}
           <div className="tertiary cmp-hint">
             带写入按钮的字段与文件不一致；catalog 空值不写入。
-            {matches.length > 1 ? "切换上方匹配可写入不同记录的字段。" : ""}
+            {matches.length > 1 ? "切换上方匹配可写入不同记录的字段；点垃圾桶可删除该条记录。" : ""}
           </div>
         </div>
       )}
@@ -629,10 +722,11 @@ export function ComparePanel({
                 </span>
               ))}
             {tradIssue && <span className="cmp-archive-trad">含繁体</span>}
+            {yearIssue && <span className="cmp-archive-year">缺年份</span>}
           </div>
           <label
             className="cmp-archive-mode"
-            title="按歌手生效：同歌手（简繁/大小写/标点等价）全部歌曲一起切换；勾选后归档到 archived/{歌手}/{年份} - {专辑}/"
+            title="按歌手生效：同歌手（简繁/大小写/标点等价）全部歌曲一起切换；勾选后归档到 archived/{歌手}/{年份} - {专辑}/（缺年份时直接放歌手目录）"
           >
             <input
               type="checkbox"
@@ -643,9 +737,14 @@ export function ComparePanel({
             按专辑归档
             <span className="tertiary">该歌手全部歌曲</span>
           </label>
-          {byAlbum && (!data.track.year.trim() || !data.track.album.trim()) && (
+          {byAlbum && !data.track.year.trim() && (
             <div className="tertiary cmp-hint">
-              年份或专辑为空，会归到「Unknown Year - Unknown Album」；建议先补字段。
+              缺少年份信息：整理时直接放在歌手目录（不建专辑文件夹）；建议先补年份。
+            </div>
+          )}
+          {byAlbum && data.track.year.trim() && !data.track.album.trim() && (
+            <div className="tertiary cmp-hint">
+              专辑为空，会归到「{data.track.year.trim()} - Unknown Album」；建议先补专辑。
             </div>
           )}
           {isNil(data.track.catalog_id) && (
@@ -660,42 +759,46 @@ export function ComparePanel({
                 >
                   <div className="cmp-archive-issue-row">
                     <span className="cmp-archive-msg">{issue.message}</span>
-                    <button
-                      className="btn btn-sm"
-                      disabled={writing}
-                      title={
-                        issue.kind === "trad_chars"
-                          ? "文件名与标签字段中的繁体字替换为简体（写入标签、就地改名，不挪目录）"
+                    {issue.kind !== "missing_year" && (
+                      <button
+                        className="btn btn-sm"
+                        disabled={writing}
+                        title={
+                          issue.kind === "trad_chars"
+                            ? "文件名与标签字段中的繁体字替换为简体（写入标签、就地改名，不挪目录）"
+                            : issue.kind === "song_strip_version"
+                              ? "就地重命名为 歌手 - 歌名.ext，目录不动"
+                              : issue.kind.endsWith("location")
+                                ? "只挪位置，保留当前文件名"
+                                : "只改命名，留在当前目录"
+                        }
+                        onClick={() => void normalizeIssue(issue.kind)}
+                      >
+                        {normalizing === issue.kind ? (
+                          <Loader2 size={12} className="spin" />
+                        ) : issue.kind === "trad_chars" ? (
+                          <Languages size={12} />
+                        ) : (
+                          <FolderCheck size={12} />
+                        )}
+                        {issue.kind === "trad_chars"
+                          ? "替换为简体"
                           : issue.kind === "song_strip_version"
-                            ? "就地重命名为 歌手 - 歌名.ext，目录不动"
-                            : issue.kind.endsWith("location")
-                              ? "只挪位置，保留当前文件名"
-                              : "只改命名，留在当前目录"
-                      }
-                      onClick={() => void normalizeIssue(issue.kind)}
-                    >
-                      {normalizing === issue.kind ? (
-                        <Loader2 size={12} className="spin" />
-                      ) : issue.kind === "trad_chars" ? (
-                        <Languages size={12} />
-                      ) : (
-                        <FolderCheck size={12} />
-                      )}
-                      {issue.kind === "trad_chars"
-                        ? "替换为简体"
-                        : issue.kind === "song_strip_version"
-                          ? "去括号"
-                          : "整理"}
-                    </button>
+                            ? "去括号"
+                            : "整理"}
+                      </button>
+                    )}
                   </div>
                   {issue.current && (
                     <span className="cmp-archive-path tertiary" title={issue.current}>
                       当前：{issue.current}
                     </span>
                   )}
-                  <span className="cmp-archive-path tertiary" title={issue.expected}>
-                    期望：{issue.expected}
-                  </span>
+                  {issue.expected && (
+                    <span className="cmp-archive-path tertiary" title={issue.expected}>
+                      期望：{issue.expected}
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>

@@ -152,6 +152,12 @@ export const api = {
   catalogSave: (plan: ApplyPlan) => invoke<number[]>("catalog_save", { plan }),
   catalogCompare: (trackId: number) =>
     invoke<import("./types").CompareData>("catalog_compare", { trackId }),
+  /** 删除一条 catalog 刮削记录并解除曲目关联（不改音频文件）；返回解除关联的曲目数 */
+  catalogDelete: (catalogId: number) =>
+    invoke<number>("catalog_delete", { catalogId }),
+  /** 删除整张专辑的本地刮削记录（同 source + release），解除曲目关联；不改音频文件 */
+  catalogDeleteRelease: (catalogId: number) =>
+    invoke<import("./types").CatalogDeleteResult>("catalog_delete_release", { catalogId }),
   /** 多源封面搜索（CAA/iTunes/网易云/QQ音乐）→ 候选列表（缩略图+大图 URL） */
   coverSearch: (trackId: number) =>
     invoke<import("./types").CoverCandidate[]>("cover_search", { trackId }),

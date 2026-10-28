@@ -235,6 +235,8 @@ pub fn run() {
             commands::scrape_track_albums,
             commands::scrape_build_plan,
             commands::catalog_save,
+            commands::catalog_delete,
+            commands::catalog_delete_release,
             commands::catalog_compare,
             commands::cover_search,
             commands::cover_apply,

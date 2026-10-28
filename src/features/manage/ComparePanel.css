@@ -122,6 +122,55 @@
   margin: 6px 0 8px;
 }
 
+.cmp-match-row {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.cmp-match-row .cmp-match-chip {
+  flex: 1;
+  min-width: 0;
+}
+
+.cmp-match-del {
+  width: 26px;
+  height: auto;
+  flex: none;
+  color: var(--text-tertiary);
+}
+
+.cmp-match-del:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+}
+
+/* 整张专辑刮削记录删除（仅专辑模式有 release id） */
+.cmp-album-del {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  height: 22px;
+  margin: 0 0 8px;
+  padding: 0 7px;
+  border: 1px solid var(--danger-line);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.cmp-album-del:hover:not(:disabled) {
+  background: var(--danger-soft);
+}
+
+.cmp-album-del:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .cmp-match-chip {
   display: flex;
   align-items: center;
@@ -326,8 +375,9 @@
   font-size: 12px;
 }
 
-/* 繁体提示标记（可选建议，不影响规范判定） */
-.cmp-archive-trad {
+/* 繁体/缺年份提示标记（可选建议，不影响规范判定） */
+.cmp-archive-trad,
+.cmp-archive-year {
   margin-left: 8px;
   color: var(--warning);
   font-weight: 600;

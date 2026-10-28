@@ -1379,6 +1379,48 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// 删除一条 catalog 刮削记录，并解除引用它的曲目关联（不动音频文件）。
+    /// 返回解除关联的曲目数；记录不存在时报错，不做任何改动。
+    pub fn delete_catalog(&self, catalog_id: i64) -> Result<usize> {
+        let tx = self.transaction()?;
+        let unlinked = tx.execute(
+            "UPDATE tracks SET catalog_id = NULL WHERE catalog_id = ?1",
+            params![catalog_id],
+        )?;
+        let deleted = tx.execute("DELETE FROM catalog WHERE id = ?1", params![catalog_id])?;
+        if deleted == 0 {
+            return Err(anyhow!("该刮削记录不存在或已删除"));
+        }
+        tx.commit()?;
+        Ok(unlinked)
+    }
+
+    /// 删除整张专辑的本地刮削记录（同一 `source + release_mbid` 的全部行），
+    /// 并解除引用这些行的曲目关联（不动音频文件）。
+    /// 单曲刮削没有发行 id，不能整张删除——返回错误。
+    pub fn delete_catalog_release(&self, catalog_id: i64) -> Result<CatalogDeleteResult> {
+        let row = self
+            .get_catalog(catalog_id)?
+            .ok_or_else(|| anyhow!("该刮削记录不存在或已删除"))?;
+        anyhow::ensure!(
+            !row.release_mbid.trim().is_empty(),
+            "这条记录没有发行信息，无法按整张专辑删除"
+        );
+        let tx = self.transaction()?;
+        let unlinked = tx.execute(
+            "UPDATE tracks SET catalog_id = NULL WHERE catalog_id IN (
+                 SELECT id FROM catalog WHERE source = ?1 AND release_mbid = ?2
+             )",
+            params![row.source, row.release_mbid],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM catalog WHERE source = ?1 AND release_mbid = ?2",
+            params![row.source, row.release_mbid],
+        )?;
+        tx.commit()?;
+        Ok(CatalogDeleteResult { deleted, unlinked })
+    }
+
     /// 更新同一发行下全部 catalog 行的封面引用（单独刮封面后调用）。
     /// 按 (source, release_mbid) 定位：各源 id 命名空间独立，可能撞值。
     pub fn set_catalog_cover(&self, source: &str, release_mbid: &str, cover_path: &str) -> Result<()> {
@@ -1665,6 +1707,15 @@ impl LibraryDb {
         }
         Ok(n)
     }
+}
+
+/// 删除整张专辑刮削记录的结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogDeleteResult {
+    /// 删除的 catalog 行数
+    pub deleted: usize,
+    /// 解除关联的曲目数
+    pub unlinked: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2169,6 +2220,87 @@ mod tests {
         assert!(n >= 1, "inherit 应至少补上一条");
         let after = db.get_track_by_path(&probe.path).unwrap().unwrap();
         assert_eq!(after.catalog_id, Some(cat_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_catalog_unlinks_tracks_and_removes_row() {
+        let (dir, db) = temp_db("delete-catalog");
+        let path = dir.join("周杰伦 - 晴天.flac");
+        db.upsert_track(&sample_track(&path.to_string_lossy()), 1000, 1)
+            .unwrap();
+        let track_id = db
+            .get_track_by_path(&path.to_string_lossy())
+            .unwrap()
+            .unwrap()
+            .id;
+        let keep = seed_catalog(&db, "rel-keep", "叶惠美", "周杰伦");
+        let drop = seed_catalog(&db, "rel-drop", "范特西", "周杰伦");
+        db.link_track_catalog(track_id, drop).unwrap();
+
+        // 删除未关联的另一条：曲目关联不变
+        assert_eq!(db.delete_catalog(keep).unwrap(), 0);
+        assert!(db.get_catalog(keep).unwrap().is_none());
+        assert_eq!(
+            db.get_track_by_id(track_id).unwrap().unwrap().catalog_id,
+            Some(drop)
+        );
+
+        // 删除已关联条：曲目解除关联
+        assert_eq!(db.delete_catalog(drop).unwrap(), 1);
+        assert!(db.get_catalog(drop).unwrap().is_none());
+        assert_eq!(
+            db.get_track_by_id(track_id).unwrap().unwrap().catalog_id,
+            None
+        );
+
+        // 已删除：报错
+        assert!(db.delete_catalog(drop).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_catalog_release_removes_all_release_rows() {
+        let (dir, db) = temp_db("delete-release");
+        let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+        for name in ["a.flac", "b.flac", "c.flac"] {
+            db.upsert_track(&sample_track(&path(name)), 1000, 1).unwrap();
+        }
+        let track = |name: &str| {
+            db.get_track_by_path(&path(name))
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        let id_a = track("a.flac");
+        let id_b = track("b.flac");
+        let id_c = track("c.flac");
+        // 同一发行两条 + 另一发行一条
+        let rel_a = seed_catalog(&db, "rel-1", "叶惠美", "周杰伦");
+        let rel_b = seed_catalog(&db, "rel-1", "叶惠美 (Disc 2)", "周杰伦");
+        let other = seed_catalog(&db, "rel-2", "范特西", "周杰伦");
+        db.link_track_catalog(id_a, rel_a).unwrap();
+        db.link_track_catalog(id_b, rel_b).unwrap();
+        db.link_track_catalog(id_c, other).unwrap();
+
+        let res = db.delete_catalog_release(rel_a).unwrap();
+        assert_eq!(res.deleted, 2);
+        assert_eq!(res.unlinked, 2);
+        assert!(db.get_catalog(rel_a).unwrap().is_none());
+        assert!(db.get_catalog(rel_b).unwrap().is_none());
+        // 另一张专辑不受影响
+        assert!(db.get_catalog(other).unwrap().is_some());
+        assert_eq!(
+            db.get_track_by_id(id_c).unwrap().unwrap().catalog_id,
+            Some(other)
+        );
+
+        // 无发行 id（单曲刮削）：拒绝整张删除
+        let single = seed_catalog(&db, "", "单曲", "周杰伦");
+        assert!(db.delete_catalog_release(single).is_err());
+        assert!(db.get_catalog(single).unwrap().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

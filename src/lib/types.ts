@@ -585,6 +585,14 @@ export interface CatalogRow {
   created_at: string;
 }
 
+/** 删除整张专辑刮削记录的结果 */
+export interface CatalogDeleteResult {
+  /** 删除的 catalog 行数 */
+  deleted: number;
+  /** 解除关联的曲目数 */
+  unlinked: number;
+}
+
 export interface CompareData {
   track: TrackRow;
   catalog: CatalogRow | null;
@@ -726,12 +734,12 @@ export type FolderMeta = FolderFile;
 
 /** 一项归档问题 */
 export interface ArchiveIssue {
-  /** "song_location" | "song_name" | "song_strip_version" | "lyrics_location" | "lyrics_name" | "trad_chars" */
+  /** "song_location" | "song_name" | "song_strip_version" | "lyrics_location" | "lyrics_name" | "trad_chars" | "missing_year" */
   kind: string;
   message: string;
   current: string;
   expected: string;
-  /** true = 可选建议（如去除末尾版本括号、繁体提示），不影响规范判定 */
+  /** true = 可选建议（如去除末尾版本括号、繁体/缺年份提示），不影响规范判定 */
   optional: boolean;
 }
 
