@@ -15,12 +15,15 @@ import { HistoryPage } from "./features/history/HistoryPage";
 import { ManagePage } from "./features/manage/ManagePage";
 import { LyricsWindow } from "./features/manage/LyricsWindow";
 import { NowPlayingPage } from "./features/player/NowPlayingPage";
+import { TaskbarLyricsWindow } from "./features/player/TaskbarLyricsWindow";
 import { PlaylistsPage } from "./features/playlists/PlaylistsPage";
 import { SettingsPage } from "./features/settings/SettingsPage";
 import { VizSettingsWindow } from "./features/visualizer/VizSettingsWindow";
 import { useApp } from "./state/useApp";
 import { useFavorites } from "./state/useFavorites";
 import { DialogHost } from "./lib/dialog";
+import { api } from "./lib/api";
+import type { AppSettings } from "./lib/types";
 
 function windowKind(): string | null {
   return new URLSearchParams(window.location.search).get("win");
@@ -50,6 +53,27 @@ export default function App() {
     return () => unlisten?.();
   }, []);
 
+  // 主窗口初始化任务栏歌词开关状态（独立窗口由设置决定，不在子窗口里查）
+  useEffect(() => {
+    if (windowKind() !== null) return;
+    void api
+      .getSettings()
+      .then((s) => useApp.getState().setTaskbarLyrics(s.taskbar_lyrics ?? false))
+      .catch(() => undefined);
+  }, []);
+
+  // 任务栏歌词窗口里点封面退出模式：同步主窗口按钮状态
+  useEffect(() => {
+    if (windowKind() !== null) return;
+    let unlisten: (() => void) | undefined;
+    void listen<AppSettings>("settings://changed", (e) => {
+      useApp.getState().setTaskbarLyrics(e.payload.taskbar_lyrics ?? false);
+    }).then((f) => {
+      unlisten = f;
+    });
+    return () => unlisten?.();
+  }, []);
+
   // 独立子窗口：不渲染主壳
   const win = windowKind();
   if (win === "lyrics") {
@@ -57,6 +81,9 @@ export default function App() {
   }
   if (win === "viz-settings") {
     return <VizSettingsWindow />;
+  }
+  if (win === "taskbar") {
+    return <TaskbarLyricsWindow />;
   }
 
   // mini 模式：同窗缩成玻璃小卡，只留播放壳（关闭询问/通用弹窗仍可用）

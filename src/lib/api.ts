@@ -29,6 +29,12 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   updateSettings: (patch: SettingsPatch) =>
     invoke<AppSettings>("update_settings", { patch }),
+  /** 任务栏歌词开关（落盘 + 开/关独立子窗口） */
+  taskbarLyricsSet: (enabled: boolean) =>
+    invoke<boolean>("taskbar_lyrics_set", { enabled }),
+  /** 任务栏歌词内容宽度（物理像素） */
+  taskbarLyricsResize: (width: number) =>
+    invoke<void>("taskbar_lyrics_resize", { width }),
   openPath: (path: string) => invoke<void>("open_path", { path }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   /** 关闭询问：action = tray|exit；remember 记住为默认关闭行为 */

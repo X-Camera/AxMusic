@@ -5,7 +5,8 @@
   "windows": [
     "main",
     "lyrics-search",
-    "viz-settings"
+    "viz-settings",
+    "taskbar-lyrics"
   ],
   "permissions": [
     "core:default",

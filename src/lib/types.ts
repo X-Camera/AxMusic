@@ -273,6 +273,8 @@ export interface AppSettings {
   close_behavior: CloseBehavior;
   theme_mode: ThemeMode;
   color_scheme: ColorScheme;
+  /** 任务栏歌词（独立子窗口） */
+  taskbar_lyrics: boolean;
 }
 
 export type SideVizKind =

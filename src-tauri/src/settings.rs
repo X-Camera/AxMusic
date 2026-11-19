@@ -663,6 +663,9 @@ pub struct AppSettings {
     /// 皮肤（表面 + 强调色家族）
     #[serde(default)]
     pub color_scheme: ColorScheme,
+    /// 任务栏歌词（独立子窗口，默认关）
+    #[serde(default)]
+    pub taskbar_lyrics: bool,
 }
 
 fn default_volume() -> f32 {
@@ -711,6 +714,7 @@ impl Default for AppSettings {
             close_behavior: CloseBehavior::default(),
             theme_mode: ThemeMode::default(),
             color_scheme: ColorScheme::default(),
+            taskbar_lyrics: false,
         }
     }
 }

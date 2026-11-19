@@ -19,6 +19,7 @@ mod settings;
 mod shell_menu;
 mod tagger;
 mod taskbar;
+mod taskbar_lyrics;
 mod text_norm;
 mod tray;
 
@@ -56,6 +57,7 @@ pub fn run() {
             eprintln!("[AxMusic] data_root = {}", data_root.display());
 
             let app_settings = settings::load();
+            let taskbar_lyrics_on = app_settings.taskbar_lyrics;
             // 全局 library_root：歌词路径解析等无 AppState 场景使用
             paths::set_library_root(
                 app_settings
@@ -156,6 +158,14 @@ pub fn run() {
                 .collect();
             shell_menu::dispatch_from_args(&handle, &argv);
             shell_menu::flush_pending(&handle);
+            if taskbar_lyrics_on {
+                if let Err(e) = taskbar_lyrics::enable(app.handle()) {
+                    eprintln!("[taskbar-lyrics] 启动时开启失败: {e}");
+                } else if let Some(w) = app.get_webview_window("main") {
+                    // 任务栏模式启动：主界面直接隐藏（任务栏按钮随之消失）
+                    let _ = w.hide();
+                }
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -188,6 +198,8 @@ pub fn run() {
             commands::get_app_info,
             commands::get_settings,
             commands::update_settings,
+            commands::taskbar_lyrics_set,
+            commands::taskbar_lyrics_resize,
             commands::open_path,
             commands::open_url,
             commands::resolve_window_close,

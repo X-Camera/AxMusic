@@ -82,6 +82,10 @@
   color: var(--text);
 }
 
+.btn.topbar-icon.is-on {
+  color: var(--accent);
+}
+
 .btn.topbar-icon svg {
   width: 15px;
   height: 15px;

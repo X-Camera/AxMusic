@@ -1,7 +1,8 @@
-import { ArrowLeft, PictureInPicture2, Search } from "lucide-react";
+import { ArrowLeft, PanelBottom, PictureInPicture2, Search } from "lucide-react";
 import { notNil } from "../lib/nil";
 import type { ReactNode } from "react";
 
+import { api } from "../lib/api";
 import { enterMiniMode, exitMiniMode } from "../lib/miniMode";
 import { useApp } from "../state/useApp";
 import { ThemeToggle } from "./ThemeToggle";
@@ -23,6 +24,8 @@ export function TopBar({
   /** 有则在左上角显示「返回」 */
   onBack?: () => void;
 }) {
+  const taskbarLyrics = useApp((s) => s.taskbarLyrics);
+
   return (
     <header className="topbar" data-tauri-drag-region="deep">
       {onBack && (
@@ -43,6 +46,21 @@ export function TopBar({
       )}
       <div className="topbar-actions">
         {actions}
+        <button
+          type="button"
+          className={`btn topbar-icon${taskbarLyrics ? " is-on" : ""}`}
+          title={taskbarLyrics ? "关闭任务栏歌词" : "任务栏歌词"}
+          aria-label={taskbarLyrics ? "关闭任务栏歌词" : "任务栏歌词"}
+          aria-pressed={taskbarLyrics}
+          onClick={() => {
+            void api
+              .taskbarLyricsSet(!useApp.getState().taskbarLyrics)
+              .then((on) => useApp.getState().setTaskbarLyrics(on))
+              .catch(() => undefined);
+          }}
+        >
+          <PanelBottom size={15} />
+        </button>
         <button
           type="button"
           className="btn topbar-icon"

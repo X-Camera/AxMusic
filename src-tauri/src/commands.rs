@@ -349,6 +349,46 @@ pub fn update_settings(
     Ok(snapshot)
 }
 
+/// 任务栏歌词开关：窗口开/关成功后再落盘，失败不改设置。
+/// 必须 async——同步命令在主线程执行，内部创建窗口会卡死事件循环。
+#[tauri::command]
+pub async fn taskbar_lyrics_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    if enabled {
+        crate::taskbar_lyrics::enable(&app)?;
+    } else {
+        crate::taskbar_lyrics::disable(&app);
+    }
+    let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
+    if guard.taskbar_lyrics != enabled {
+        guard.taskbar_lyrics = enabled;
+        settings::save(&guard).map_err(|e| e.to_string())?;
+        let snapshot = guard.clone();
+        drop(guard);
+        let _ = app.emit("settings://changed", &snapshot);
+    }
+    // 模式切换后的主窗口表现：进入即隐藏（任务栏按钮随之消失），退出还原正常窗口
+    if let Some(w) = app.get_webview_window("main") {
+        if enabled {
+            let _ = w.hide();
+        } else {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }
+    Ok(enabled)
+}
+
+/// 任务栏歌词内容宽度（物理像素由前端按 devicePixelRatio 换算）。
+#[tauri::command]
+pub fn taskbar_lyrics_resize(app: AppHandle, width: i32) {
+    crate::taskbar_lyrics::set_content_width(&app, width);
+}
+
 /// 在资源管理器中打开目录（设置页「打开数据目录」）。
 #[tauri::command]
 pub fn open_path(path: String) -> Result<(), String> {

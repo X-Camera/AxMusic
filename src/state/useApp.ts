@@ -18,6 +18,9 @@ interface AppState {
   /** mini 模式（主窗缩成桌面角玻璃小卡 / 回到默认） */
   miniMode: boolean;
   setMiniMode: (v: boolean) => void;
+  /** 任务栏歌词开关（独立窗口，状态来自设置） */
+  taskbarLyrics: boolean;
+  setTaskbarLyrics: (v: boolean) => void;
   /** 播放列表右边栏（迷你条按钮切换；管理/设置点左区自动收起） */
   queuePanelOpen: boolean;
   setQueuePanelOpen: (v: boolean) => void;
@@ -120,6 +123,8 @@ export const useApp = create<AppState>((set, get) => ({
   setFullPlayer: (fullPlayer) => set({ fullPlayer }),
   miniMode: false,
   setMiniMode: (miniMode) => set({ miniMode }),
+  taskbarLyrics: false,
+  setTaskbarLyrics: (taskbarLyrics) => set({ taskbarLyrics }),
   queuePanelOpen: false,
   setQueuePanelOpen: (queuePanelOpen) => set({ queuePanelOpen }),
   toggleQueuePanel: () => set((s) => ({ queuePanelOpen: !s.queuePanelOpen })),
