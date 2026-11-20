@@ -58,6 +58,7 @@ pub fn run() {
 
             let app_settings = settings::load();
             let taskbar_lyrics_on = app_settings.taskbar_lyrics;
+            let taskbar_lyrics_margin = app_settings.taskbar_lyrics_margin;
             // 全局 library_root：歌词路径解析等无 AppState 场景使用
             paths::set_library_root(
                 app_settings
@@ -159,7 +160,9 @@ pub fn run() {
             shell_menu::dispatch_from_args(&handle, &argv);
             shell_menu::flush_pending(&handle);
             if taskbar_lyrics_on {
-                if let Err(e) = taskbar_lyrics::enable(app.handle()) {
+                if let Err(e) =
+                    taskbar_lyrics::enable(app.handle(), taskbar_lyrics_margin as i32)
+                {
                     eprintln!("[taskbar-lyrics] 启动时开启失败: {e}");
                 } else if let Some(w) = app.get_webview_window("main") {
                     // 任务栏模式启动：主界面直接隐藏（任务栏按钮随之消失）

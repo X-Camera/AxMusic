@@ -275,6 +275,8 @@ export interface AppSettings {
   color_scheme: ColorScheme;
   /** 任务栏歌词（独立子窗口） */
   taskbar_lyrics: boolean;
+  /** 任务栏歌词胶囊右缘距屏幕右缘（逻辑像素，固定不随托盘图标增减跳动） */
+  taskbar_lyrics_margin: number;
 }
 
 export type SideVizKind =

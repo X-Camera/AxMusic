@@ -666,7 +666,14 @@ pub struct AppSettings {
     /// 任务栏歌词（独立子窗口，默认关）
     #[serde(default)]
     pub taskbar_lyrics: bool,
+    /// 任务栏歌词胶囊右缘距屏幕右缘的**最小**距离（逻辑像素，按窗口缩放换算成物理像素）。
+    /// 通知区图标增多向左扩展碰到胶囊时，胶囊会顺势左移避让。
+    #[serde(default = "default_taskbar_lyrics_margin")]
+    pub taskbar_lyrics_margin: u32,
 }
+
+/// 任务栏歌词右侧最小留白默认值：让开通知区（托盘图标 + 时钟）并留一点余量。
+pub const TASKBAR_LYRICS_MARGIN_DEFAULT: u32 = 520;
 
 fn default_volume() -> f32 {
     0.8
@@ -688,6 +695,10 @@ fn default_lyrics_line_height() -> f32 {
 /// 主界面歌词默认行距（与满窗独立，当前同为 1.5）
 fn default_side_lyrics_line_height() -> f32 {
     1.5
+}
+
+fn default_taskbar_lyrics_margin() -> u32 {
+    TASKBAR_LYRICS_MARGIN_DEFAULT
 }
 
 impl Default for AppSettings {
@@ -715,6 +726,7 @@ impl Default for AppSettings {
             theme_mode: ThemeMode::default(),
             color_scheme: ColorScheme::default(),
             taskbar_lyrics: false,
+            taskbar_lyrics_margin: default_taskbar_lyrics_margin(),
         }
     }
 }

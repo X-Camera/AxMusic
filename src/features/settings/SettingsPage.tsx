@@ -60,7 +60,10 @@ const CLOSE_BEHAVIORS: { id: CloseBehavior; label: string }[] = [
   { id: "exit", label: "退出" },
 ];
 
-type SectionKey = "playback" | "lyrics" | "sideLyrics" | "fullLyrics" | "ui";
+type SectionKey = "playback" | "lyrics" | "sideLyrics" | "fullLyrics" | "taskbarLyrics" | "ui";
+
+/** 与 Rust `TASKBAR_LYRICS_MARGIN_DEFAULT` 对齐（逻辑像素） */
+const TASKBAR_LYRICS_MARGIN_DEFAULT = 520;
 
 /** 与 Rust `AppSettings::default()` 对齐；恢复默认按钮按区块回放 */
 const SECTION_DEFAULTS: Record<SectionKey, SettingsPatch> = {
@@ -85,6 +88,9 @@ const SECTION_DEFAULTS: Record<SectionKey, SettingsPatch> = {
     lyrics_font_scale: 1,
     lyrics_font: "display" as LyricsFont,
     lyrics_line_height: 1.5,
+  },
+  taskbarLyrics: {
+    taskbar_lyrics_margin: TASKBAR_LYRICS_MARGIN_DEFAULT,
   },
   ui: {
     songs_view: "list" as SongsView,
@@ -657,6 +663,28 @@ export function SettingsPage() {
                   label="行距"
                   format={(v) => v.toFixed(2)}
                   onChange={(v) => void patch({ lyrics_line_height: v })}
+                />
+              </Row>
+            </Section>
+
+            <Section
+              title="任务栏歌词"
+              onReset={() => resetSection("taskbarLyrics")}
+            >
+              <Row
+                label="距屏幕右缘（最小）"
+                hint="胶囊右缘至少离屏幕右侧这么远（逻辑像素）；通知区图标增多向左扩展时会顺势左移避让"
+              >
+                <RangeCtrl
+                  min={0}
+                  max={1200}
+                  step={10}
+                  value={
+                    settings.taskbar_lyrics_margin ?? TASKBAR_LYRICS_MARGIN_DEFAULT
+                  }
+                  label="任务栏歌词距屏幕右缘最小值"
+                  format={(v) => `${v} px`}
+                  onChange={(v) => void patch({ taskbar_lyrics_margin: v })}
                 />
               </Row>
             </Section>

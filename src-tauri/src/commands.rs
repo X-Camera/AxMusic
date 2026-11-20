@@ -240,6 +240,8 @@ pub struct SettingsPatch {
     pub close_behavior: Option<crate::settings::CloseBehavior>,
     pub theme_mode: Option<crate::settings::ThemeMode>,
     pub color_scheme: Option<crate::settings::ColorScheme>,
+    /// 任务栏歌词右缘距屏幕右缘（逻辑像素）
+    pub taskbar_lyrics_margin: Option<u32>,
 }
 
 #[tauri::command]
@@ -332,9 +334,21 @@ pub fn update_settings(
     if let Some(c) = patch.color_scheme {
         guard.color_scheme = c;
     }
+    let mut taskbar_margin: Option<u32> = None;
+    if let Some(v) = patch.taskbar_lyrics_margin {
+        let v = v.min(2000);
+        if guard.taskbar_lyrics_margin != v {
+            guard.taskbar_lyrics_margin = v;
+            taskbar_margin = Some(v);
+        }
+    }
     settings::save(&guard).map_err(|e| e.to_string())?;
     let snapshot = guard.clone();
     drop(guard);
+    // 任务栏歌词开着时立刻按新留白重排（窗口不存在时内部直接忽略）
+    if let Some(v) = taskbar_margin {
+        crate::taskbar_lyrics::set_margin(&app, v as i32);
+    }
     let _ = app.emit("settings://changed", &snapshot);
 
     // 锁外重算当前曲增益，并广播 player://state，让徽标立刻对准新模式
@@ -358,7 +372,12 @@ pub async fn taskbar_lyrics_set(
     enabled: bool,
 ) -> Result<bool, String> {
     if enabled {
-        crate::taskbar_lyrics::enable(&app)?;
+        let margin = state
+            .settings
+            .lock()
+            .map(|g| g.taskbar_lyrics_margin)
+            .unwrap_or(crate::settings::TASKBAR_LYRICS_MARGIN_DEFAULT);
+        crate::taskbar_lyrics::enable(&app, margin as i32)?;
     } else {
         crate::taskbar_lyrics::disable(&app);
     }

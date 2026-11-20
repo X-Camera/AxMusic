@@ -1,4 +1,4 @@
-//! 任务栏歌词窗口：顶层置顶覆盖在任务栏通知区左侧，显示当前播放歌词。
+//! 任务栏歌词窗口：顶层置顶覆盖在任务栏上（右缘最小留白），显示当前播放歌词。
 //! 不用 SetParent 嵌入——跨进程子窗口的 WebView2 收不到真实鼠标输入。
 //! 仅 Windows；非 Windows 为空实现。
 
@@ -6,18 +6,20 @@
 mod imp {
     use tauri::AppHandle;
 
-    pub fn enable(_app: &AppHandle) -> Result<(), String> {
+    pub fn enable(_app: &AppHandle, _margin_logical: i32) -> Result<(), String> {
         Err("任务栏歌词仅支持 Windows".into())
     }
 
     pub fn disable(_app: &AppHandle) {}
 
     pub fn set_content_width(_app: &AppHandle, _width: i32) {}
+
+    pub fn set_margin(_app: &AppHandle, _margin_logical: i32) {}
 }
 
 #[cfg(windows)]
 mod imp {
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
@@ -27,11 +29,16 @@ mod imp {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
+    use windows::Win32::UI::Accessibility::{
+        SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
-        GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+        GW_HWNDPREV, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
     };
 
     const LABEL: &str = "taskbar-lyrics";
@@ -39,27 +46,85 @@ mod imp {
     const DEFAULT_WIDTH: i32 = 620;
     const MIN_WIDTH: i32 = 220;
     const MAX_WIDTH: i32 = 1200;
-    /// 找不到托盘窗口时，从任务栏右缘预留的物理像素
-    const TRAY_FALLBACK: i32 = 320;
+    /// 任务栏左缘至少留出的空隙（物理像素）
     const TRAY_GAP: i32 = 8;
     const INSET: i32 = 4;
     /// 任务栏自动隐藏时，与显示器相交小于该像素即视为隐藏
     const TASKBAR_VISIBLE_MIN: i32 = 8;
+    /// 巡检间隔：兜底跟随任务栏位置/自动隐藏/全屏与 z 序（前台变化由钩子即时处理）
+    const WATCHDOG_TICK: Duration = Duration::from_millis(100);
 
     static HWND_CELL: OnceLock<Mutex<Option<isize>>> = OnceLock::new();
     static CONTENT_WIDTH: AtomicI32 = AtomicI32::new(DEFAULT_WIDTH);
+    /// 胶囊右缘距屏幕右缘的**最小**距离（物理像素），由设置里的逻辑像素按窗口缩放换算后写入
+    static RIGHT_MARGIN: AtomicI32 =
+        AtomicI32::new(crate::settings::TASKBAR_LYRICS_MARGIN_DEFAULT as i32);
+    /// 前台窗口变化钩子句柄（0 = 未安装）
+    static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
 
     fn cell() -> &'static Mutex<Option<isize>> {
         HWND_CELL.get_or_init(|| Mutex::new(None))
     }
 
-    pub fn enable(app: &AppHandle) -> Result<(), String> {
+    /// 前台窗口变化（点任务栏/托盘图标、切应用）→ 立刻校正显隐与 z 序，不等巡检。
+    /// OUTOFCONTEXT 回调由安装钩子的主线程（有消息循环）派发。
+    unsafe extern "system" fn on_foreground_changed(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        _foreground: HWND,
+        _object: i32,
+        _child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        let Some(raw) = *cell().lock().unwrap_or_else(|e| e.into_inner()) else {
+            return;
+        };
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        if IsWindow(hwnd).as_bool() {
+            let _ = place(hwnd);
+        }
+    }
+
+    /// 安装前台变化钩子（必须在有消息循环的主线程调用）
+    fn install_foreground_hook() {
+        if FOREGROUND_HOOK.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        unsafe {
+            let hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(on_foreground_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if !hook.is_invalid() {
+                FOREGROUND_HOOK.store(hook.0 as isize, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn uninstall_foreground_hook() {
+        let raw = FOREGROUND_HOOK.swap(0, Ordering::Relaxed);
+        if raw != 0 {
+            unsafe {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(raw as *mut std::ffi::c_void));
+            }
+        }
+    }
+
+    pub fn enable(app: &AppHandle, margin_logical: i32) -> Result<(), String> {
         if let Some(w) = app.get_webview_window(LABEL) {
             let alive = w
                 .hwnd()
                 .map(|raw| unsafe { IsWindow(HWND(raw.0 as *mut std::ffi::c_void)).as_bool() })
                 .unwrap_or(false);
             if alive {
+                set_margin(app, margin_logical);
+                let _ = app.run_on_main_thread(install_foreground_hook);
                 let _ = w.show();
                 return Ok(());
             }
@@ -94,6 +159,9 @@ mod imp {
                     .ok_or_else(|| "任务栏歌词窗口未注册".to_string())?;
                 let raw = win.hwnd().map_err(|e| e.to_string())?;
                 let hwnd = HWND(raw.0 as *mut std::ffi::c_void);
+                let scale = win.scale_factor().unwrap_or(1.0);
+                RIGHT_MARGIN.store(margin_physical(margin_logical, scale), Ordering::Relaxed);
+                install_foreground_hook();
                 unsafe {
                     // 不抢焦点、不进 Alt+Tab；顶层窗口样式保持 WS_POPUP 由 Tauri 管理
                     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -133,6 +201,8 @@ mod imp {
 
     pub fn disable(app: &AppHandle) {
         *cell().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // 同步卸载：避免快速关→开时排队的卸载在重新安装之后才执行，把钩子摘掉
+        uninstall_foreground_hook();
         if let Some(w) = app.get_webview_window(LABEL) {
             let _ = w.close();
         }
@@ -153,10 +223,36 @@ mod imp {
         });
     }
 
-    /// 低频巡检：跟随任务栏位置/尺寸、自动隐藏与前台全屏应用
+    /// 逻辑像素按窗口缩放换算成物理像素
+    fn margin_physical(margin_logical: i32, scale: f64) -> i32 {
+        ((margin_logical.max(0) as f64) * scale).round() as i32
+    }
+
+    /// 设置里的右缘留白变化：换算后立刻重排（窗口没开时忽略）。
+    pub fn set_margin(app: &AppHandle, margin_logical: i32) {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(win) = handle.get_webview_window(LABEL) else {
+                return;
+            };
+            let scale = win.scale_factor().unwrap_or(1.0);
+            RIGHT_MARGIN.store(margin_physical(margin_logical, scale), Ordering::Relaxed);
+            let Some(raw) = *cell().lock().unwrap_or_else(|e| e.into_inner()) else {
+                return;
+            };
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            unsafe {
+                if IsWindow(hwnd).as_bool() {
+                    let _ = place(hwnd);
+                }
+            }
+        });
+    }
+
+    /// 低频巡检：跟随任务栏位置/尺寸、自动隐藏与前台全屏应用，并把被任务栏压住的窗口抬回来
     fn spawn_watchdog(app: AppHandle, hwnd_raw: isize) {
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(800));
+            std::thread::sleep(WATCHDOG_TICK);
             let current = *cell().lock().unwrap_or_else(|e| e.into_inner());
             if current != Some(hwnd_raw) {
                 break;
@@ -177,7 +273,7 @@ mod imp {
         });
     }
 
-    /// 定位到通知区左侧；任务栏隐藏或前台全屏时隐藏自己
+    /// 定位到任务栏右侧最小留白处（通知区左扩时避让）；任务栏隐藏或前台全屏时隐藏自己
     unsafe fn place(hwnd: HWND) -> Result<(), String> {
         let taskbar = FindWindowW(w!("Shell_TrayWnd"), None)
             .map_err(|e| format!("找不到任务栏窗口: {e}"))?;
@@ -203,11 +299,21 @@ mod imp {
             return Ok(());
         }
 
-        let tray_left =
-            tray_notify_left(taskbar, &taskbar_rect).unwrap_or(taskbar_w - TRAY_FALLBACK);
-        let avail = tray_left - TRAY_GAP * 2;
+        // 右缘留白是「最小距离」：通知区图标增多向左扩展时，胶囊跟着往左让；
+        // 留白过大时收紧，至少给胶囊留出 MIN_WIDTH
+        let margin = RIGHT_MARGIN
+            .load(Ordering::Relaxed)
+            .clamp(0, (taskbar_w - MIN_WIDTH - TRAY_GAP).max(0));
+        let right_edge = match tray_notify_left(taskbar, &taskbar_rect) {
+            Some(tray_left) => {
+                (taskbar_rect.left + tray_left - TRAY_GAP).min(taskbar_rect.right - margin)
+            }
+            None => taskbar_rect.right - margin,
+        };
         let desired = CONTENT_WIDTH.load(Ordering::Relaxed);
-        let width = desired.clamp(MIN_WIDTH, MAX_WIDTH).min(avail);
+        let width = desired
+            .clamp(MIN_WIDTH, MAX_WIDTH)
+            .min(right_edge - taskbar_rect.left - TRAY_GAP);
         if width < 80 {
             return Ok(());
         }
@@ -215,32 +321,80 @@ mod imp {
         if height <= 0 {
             return Ok(());
         }
-        let x = taskbar_rect.left + tray_left - TRAY_GAP - width;
+        let x = right_edge - width;
         let y = taskbar_rect.top + INSET;
 
         let mut current = RECT::default();
         let _ = GetWindowRect(hwnd, &mut current);
         let visible = IsWindowVisible(hwnd).as_bool();
-        if visible
-            && current.left == x
+        let same_geometry = current.left == x
             && current.top == y
             && current.right - current.left == width
-            && current.bottom - current.top == height
-        {
+            && current.bottom - current.top == height;
+        // 点任务栏/托盘图标时 Explorer 会把任务栏提到同为置顶的我们之上，
+        // 窗口 IsWindowVisible 仍为 true 却被整条盖住。几何没变也要单独校正 z 序。
+        let covered = taskbar_above(hwnd, taskbar);
+        if visible && same_geometry {
+            if covered {
+                raise_above_taskbar(hwnd, taskbar)?;
+            }
             return Ok(());
         }
 
+        // 被任务栏压住时插回任务栏正上方（落在“任务栏上面那个窗口”之后，
+        // 不会压住已打开的托盘菜单）；否则只改位置尺寸，不动 z 序。
+        let insert_after = covered.then(|| GetWindow(taskbar, GW_HWNDPREV).ok().unwrap_or_default());
+        let mut flags = SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
+        if insert_after.is_none() {
+            flags |= SWP_NOZORDER;
+        }
         SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            insert_after.unwrap_or_default(),
             x,
             y,
             width,
             height,
-            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            flags,
         )
         .map_err(|e| format!("定位任务栏歌词窗口失败: {e}"))?;
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Ok(())
+    }
+
+    /// 任务栏是否在 z 序上压着我们的窗口：从自己往上走，先遇到任务栏就是被压住。
+    unsafe fn taskbar_above(hwnd: HWND, taskbar: HWND) -> bool {
+        let mut cur = hwnd;
+        for _ in 0..256 {
+            match GetWindow(cur, GW_HWNDPREV) {
+                Ok(next) if !next.is_invalid() => {
+                    if next == taskbar {
+                        return true;
+                    }
+                    cur = next;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// 插回任务栏正上方：盖住任务栏，但保留已打开弹窗（托盘菜单等）盖在胶囊上面。
+    unsafe fn raise_above_taskbar(hwnd: HWND, taskbar: HWND) -> Result<(), String> {
+        let after = GetWindow(taskbar, GW_HWNDPREV).ok().unwrap_or_default();
+        if after == hwnd {
+            return Ok(());
+        }
+        SetWindowPos(
+            hwnd,
+            after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        .map_err(|e| format!("调整任务栏歌词层级失败: {e}"))?;
         Ok(())
     }
 
@@ -309,4 +463,4 @@ mod imp {
     }
 }
 
-pub use imp::{disable, enable, set_content_width};
+pub use imp::{disable, enable, set_content_width, set_margin};

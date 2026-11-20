@@ -74,6 +74,8 @@ html[data-win="taskbar"] #root {
   font-weight: 500;
   line-height: 1.25;
   opacity: 0.55;
+  /* 下一句右对齐：与当前句形成「现在 / 接下来」的两端对齐 */
+  text-align: right;
 }
 
 .taskbar-lyrics-actions {
