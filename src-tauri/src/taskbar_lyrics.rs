@@ -36,9 +36,9 @@ mod imp {
         FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow,
         GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
-        GW_HWNDPREV, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW,
+        GWLP_HWNDPARENT, GW_HWNDPREV, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     const LABEL: &str = "taskbar-lyrics";
@@ -170,6 +170,14 @@ mod imp {
                         GWL_EXSTYLE,
                         ex | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize,
                     );
+                    // 把任务栏设为属主：Windows 始终把属主窗口保持在属主之上，
+                    // 点击任务栏/托盘图标时不用再抢 z 序，胶囊完全不闪（跨进程属主实测有效）。
+                    // 代价是任务栏窗口销毁（Explorer 重启）会连带销毁本窗口，巡检负责重建。
+                    if let Ok(taskbar) = FindWindowW(w!("Shell_TrayWnd"), None) {
+                        if !taskbar.is_invalid() {
+                            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, taskbar.0 as isize);
+                        }
+                    }
                     place(hwnd)?;
                 }
                 Ok(hwnd.0 as isize)
@@ -249,7 +257,8 @@ mod imp {
         });
     }
 
-    /// 低频巡检：跟随任务栏位置/尺寸、自动隐藏与前台全屏应用，并把被任务栏压住的窗口抬回来
+    /// 低频巡检：跟随任务栏位置/尺寸、自动隐藏与前台全屏应用，并把被任务栏压住的窗口抬回来。
+    /// 窗口没了（属主任务栏销毁）时按设置重建。
     fn spawn_watchdog(app: AppHandle, hwnd_raw: isize) {
         std::thread::spawn(move || loop {
             std::thread::sleep(WATCHDOG_TICK);
@@ -257,20 +266,49 @@ mod imp {
             if current != Some(hwnd_raw) {
                 break;
             }
-            let app = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-                unsafe {
-                    if IsWindow(hwnd).as_bool() {
-                        let _ = place(hwnd);
-                    } else if let Ok(mut guard) = cell().lock() {
-                        if *guard == Some(hwnd_raw) {
-                            *guard = None;
-                        }
+            let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+            if !unsafe { IsWindow(hwnd).as_bool() } {
+                if let Ok(mut guard) = cell().lock() {
+                    if *guard == Some(hwnd_raw) {
+                        *guard = None;
                     }
                 }
+                respawn_after_owner_loss(&app);
+                break;
+            }
+            let tick_app = app.clone();
+            let _ = tick_app.run_on_main_thread(move || unsafe {
+                let _ = place(HWND(hwnd_raw as *mut std::ffi::c_void));
             });
         });
+    }
+
+    /// 任务栏歌词是否仍启用 + 当前留白（设置锁只短暂持有）
+    fn taskbar_mode(app: &AppHandle) -> Option<(bool, u32)> {
+        let state = app.try_state::<crate::commands::AppState>()?;
+        let g = state.settings.lock().ok()?;
+        Some((g.taskbar_lyrics, g.taskbar_lyrics_margin))
+    }
+
+    /// 属主任务栏被销毁（Explorer 重启）时窗口会被连带销毁：若仍启用则重建一个。
+    fn respawn_after_owner_loss(app: &AppHandle) {
+        if !matches!(taskbar_mode(app), Some((true, _))) {
+            return;
+        }
+        // 等 Tauri 处理完 Destroyed、把旧窗口从管理器里移除，否则同 label 重建会失败
+        for _ in 0..15 {
+            if app.get_webview_window(LABEL).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // 等待期间用户可能已在主窗里关掉任务栏模式，别把刚关掉的窗口又建回来
+        let Some((true, margin)) = taskbar_mode(app) else {
+            return;
+        };
+        if let Err(e) = enable(app, margin as i32) {
+            eprintln!("[taskbar-lyrics] 属主任务栏重启后重建窗口失败: {e}");
+        }
     }
 
     /// 定位到任务栏右侧最小留白处（通知区左扩时避让）；任务栏隐藏或前台全屏时隐藏自己
