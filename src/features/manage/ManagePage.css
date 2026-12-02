@@ -104,6 +104,11 @@
   flex-wrap: wrap;
 }
 
+/* 芯片内图标 + 文字（「仅喜爱」的心形） */
+.manage-chips .chip {
+  gap: 5px;
+}
+
 .scan-bar {
   height: 3px;
   margin: 10px var(--space-6) 0;
@@ -165,15 +170,19 @@
 
 .side-actions {
   display: flex;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   flex-shrink: 0;
   padding: 12px 20px;
   border-top: 1px solid var(--border);
   background: var(--bg-elevated);
 }
 
+/* 一排四个操作（播放 / 歌单 / 转内嵌 / 快捷方式）：收窄内边距才放得下 */
 .side-actions .btn {
   flex: 1;
+  padding: 0 10px;
+  white-space: nowrap;
 }
 
 .spin {

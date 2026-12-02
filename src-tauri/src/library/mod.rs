@@ -562,6 +562,16 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// 歌词内嵌成功后同步文件元信息：只有 has_lyrics 变为 1（其余标签未动，不重扫）。
+    pub fn mark_lyrics_embedded(&self, id: i64, file_size: i64, mtime: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET has_lyrics = 1, file_size = ?2, mtime = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![id, file_size, mtime, now_unix_secs()],
+        )?;
+        Ok(())
+    }
+
     /// 切换歌手级「按专辑归档」（只影响之后归档的目标路径，不动磁盘文件）。
     /// 同歌手（简繁/大小写/标点等价，空歌手归 Unknown Artist）全部曲目一起更新，
     /// 返回受影响曲目数；新扫描/导入的同歌手曲目由 upsert 自动继承。
@@ -2257,6 +2267,28 @@ mod tests {
 
         // 已删除：报错
         assert!(db.delete_catalog(drop).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_lyrics_embedded_syncs_row() {
+        let (dir, db) = temp_db("mark-embedded");
+        let path = dir.join("周杰伦 - 晴天.flac");
+        db.upsert_track(&sample_track(&path.to_string_lossy()), 1000, 1)
+            .unwrap();
+        let id = db
+            .get_track_by_path(&path.to_string_lossy())
+            .unwrap()
+            .unwrap()
+            .id;
+        assert!(!db.get_track_by_id(id).unwrap().unwrap().has_lyrics);
+
+        db.mark_lyrics_embedded(id, 2000, 123).unwrap();
+        let row = db.get_track_by_id(id).unwrap().unwrap();
+        assert!(row.has_lyrics, "内嵌成功后 has_lyrics 应为 true");
+        assert_eq!(row.file_size, 2000);
+        assert_eq!(row.mtime, 123);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

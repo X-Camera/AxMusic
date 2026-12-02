@@ -17,6 +17,7 @@ mod scanner;
 mod scraper;
 mod settings;
 mod shell_menu;
+mod shortcuts;
 mod tagger;
 mod taskbar;
 mod taskbar_lyrics;
@@ -270,6 +271,8 @@ pub fn run() {
             commands::lyrics_save,
             commands::lyrics_export_sidecar,
             commands::lyrics_embed_sidecar,
+            commands::lyrics_embed_sidecar_batch,
+            commands::create_track_shortcuts,
             commands::lyrics_current,
             commands::archive_check_batch,
             commands::archive_normalize,

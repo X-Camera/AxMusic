@@ -242,6 +242,8 @@ pub struct SettingsPatch {
     pub color_scheme: Option<crate::settings::ColorScheme>,
     /// 任务栏歌词右缘距屏幕右缘（逻辑像素）
     pub taskbar_lyrics_margin: Option<u32>,
+    /// 创建歌曲快捷方式的最近目标目录
+    pub shortcut_dir: Option<String>,
 }
 
 #[tauri::command]
@@ -341,6 +343,10 @@ pub fn update_settings(
             guard.taskbar_lyrics_margin = v;
             taskbar_margin = Some(v);
         }
+    }
+    if let Some(v) = patch.shortcut_dir {
+        let v = v.trim();
+        guard.shortcut_dir = (!v.is_empty()).then(|| v.to_string());
     }
     settings::save(&guard).map_err(|e| e.to_string())?;
     let snapshot = guard.clone();
@@ -2205,6 +2211,230 @@ pub fn lyrics_embed_sidecar(
     }
     emit_lyrics_saved(&app, tid, &path_buf);
     Ok("已内嵌到文件标签（外挂 .lrc 保留未删）".into())
+}
+
+/// 批量「外挂 .lrc → 内嵌标签」结果。
+#[derive(Debug, Default, Serialize)]
+pub struct LyricsEmbedBatchResult {
+    /// 实际处理的曲目数（去重后仍存在于库中的）
+    pub total: usize,
+    pub embedded: usize,
+    /// 已有内嵌歌词，跳过（不覆盖）
+    pub skipped_embedded: usize,
+    /// 没有外挂 .lrc
+    pub skipped_no_sidecar: usize,
+    /// 外挂 .lrc 为空
+    pub skipped_empty: usize,
+    pub failed: usize,
+    /// 失败明细（最多 20 条）
+    pub errors: Vec<String>,
+}
+
+fn push_embed_error(errors: &mut Vec<String>, path: &Path, msg: &str) {
+    if errors.len() < 20 {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        errors.push(format!("{name}：{msg}"));
+    }
+}
+
+/// 批量把所选曲目的外挂歌词内嵌进文件标签（管理页多选 →「转内嵌」）。
+/// 已有内嵌歌词的曲目跳过，不覆盖；外挂 .lrc 保留不删。
+/// 写文件在独立线程 + 独立 DB 连接中完成（不占主锁），逐批发
+/// `lyrics://embed-progress` { done, total }；全部结束后发一次 `lyrics://saved`
+/// 让管理表/歌词视图刷新（不逐首广播，避免事件风暴）。
+#[tauri::command]
+pub async fn lyrics_embed_sidecar_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    track_ids: Vec<i64>,
+) -> Result<LyricsEmbedBatchResult, String> {
+    let root = require_library_root(&state)?;
+    // 锁内只取目标（路径/歌手/歌名/已有内嵌），磁盘 IO 全部放到锁外
+    let targets: Vec<(i64, String, String, String, bool)> = {
+        let guard = require_db(&state)?;
+        let db = db_ref(&guard)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut v = Vec::new();
+        for id in track_ids {
+            if id <= 0 || !seen.insert(id) {
+                continue;
+            }
+            let Ok(Some(row)) = db.get_track_by_id(id) else {
+                continue;
+            };
+            if !is_audio_path(Path::new(&row.path)) {
+                continue;
+            }
+            v.push((id, row.path, row.artist, row.title, row.has_lyrics));
+        }
+        v
+    };
+    if targets.is_empty() {
+        return Err("所选曲目没有可内嵌的目标".into());
+    }
+
+    let total = targets.len();
+    let db_path = crate::paths::library_db_path(Path::new(&root));
+    let app_bg = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || -> LyricsEmbedBatchResult {
+        // 独立连接：批量写标签期间不长时间占住主 DB 锁（WAL 并发 + busy_timeout）
+        let db = LibraryDb::open(&db_path).ok();
+        let mut out = LyricsEmbedBatchResult {
+            total,
+            ..Default::default()
+        };
+        for (i, (id, path, artist, title, has_lyrics)) in targets.into_iter().enumerate() {
+            let p = PathBuf::from(&path);
+            if has_lyrics {
+                out.skipped_embedded += 1;
+            } else {
+                let a = (!artist.is_empty()).then_some(artist.as_str());
+                let t = (!title.is_empty()).then_some(title.as_str());
+                if !lyrics::lrc_exists(&p, a, t) {
+                    out.skipped_no_sidecar += 1;
+                } else {
+                    match lyrics::read_sidecar(&p, a, t) {
+                        Err(e) => {
+                            out.failed += 1;
+                            push_embed_error(&mut out.errors, &p, &format!("{e:#}"));
+                        }
+                        Ok(text) if text.trim().is_empty() => out.skipped_empty += 1,
+                        Ok(text) => match crate::tagger::write_track(
+                            &p,
+                            &[crate::scraper::FieldChange {
+                                field: "lyrics".into(),
+                                old: String::new(),
+                                new: text,
+                            }],
+                            None,
+                            "",
+                            "",
+                        ) {
+                            Ok(()) => {
+                                out.embedded += 1;
+                                if let Some(db) = db.as_ref() {
+                                    let meta = std::fs::metadata(&p).ok();
+                                    let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
+                                    let mtime = meta
+                                        .and_then(|m| m.modified().ok())
+                                        .and_then(|t| {
+                                            t.duration_since(std::time::UNIX_EPOCH).ok()
+                                        })
+                                        .map(|d| d.as_secs() as i64)
+                                        .unwrap_or(0);
+                                    let _ = db.mark_lyrics_embedded(id, size, mtime);
+                                }
+                            }
+                            Err(e) => {
+                                out.failed += 1;
+                                push_embed_error(&mut out.errors, &p, &format!("{e:#}"));
+                            }
+                        },
+                    }
+                }
+            }
+            let done = i + 1;
+            if done % 5 == 0 || done == total {
+                let _ = app_bg.emit(
+                    "lyrics://embed-progress",
+                    serde_json::json!({ "done": done, "total": total }),
+                );
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("内嵌任务异常结束: {e}"))?;
+
+    // 一次刷新所有歌词视图（管理表 / 满窗 / 迷你条）
+    let _ = app.emit(
+        "lyrics://saved",
+        serde_json::json!({ "id": 0, "path": "", "title": "", "artist": "", "filename": "" }),
+    );
+    Ok(result)
+}
+
+/// 批量创建歌曲快捷方式结果。
+#[derive(Debug, Serialize)]
+pub struct ShortcutBatchResult {
+    pub dir: String,
+    pub created: usize,
+    /// 已存在指向同一歌曲的快捷方式，跳过
+    pub skipped: usize,
+    pub failed: usize,
+    /// 失败明细（最多 20 条）
+    pub errors: Vec<String>,
+}
+
+/// 批量创建歌曲快捷方式（.lnk）到指定目录（管理页多选 →「快捷方式」）。
+/// 只写几百字节的快捷方式文件，不读取/复制音频内容；目标为绝对路径（NAS/UNC 也可）。
+/// 已存在指向同一歌曲的快捷方式跳过；同名不同歌曲自动加序号，不覆盖已有文件。
+#[tauri::command]
+pub async fn create_track_shortcuts(
+    state: State<'_, AppState>,
+    track_ids: Vec<i64>,
+    target_dir: String,
+) -> Result<ShortcutBatchResult, String> {
+    let dir = PathBuf::from(target_dir.trim());
+    if !dir.is_dir() {
+        return Err("目标目录不存在，请重新选择".into());
+    }
+    // 锁内只取目标（路径/描述），创建文件在锁外
+    let items: Vec<crate::shortcuts::ShortcutItem> = {
+        let guard = require_db(&state)?;
+        let db = db_ref(&guard)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut v = Vec::new();
+        for id in track_ids {
+            if id <= 0 || !seen.insert(id) {
+                continue;
+            }
+            let Ok(Some(row)) = db.get_track_by_id(id) else {
+                continue;
+            };
+            let path = PathBuf::from(&row.path);
+            if !is_audio_path(&path) {
+                continue;
+            }
+            let base = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let artist = row.artist.trim();
+            let title = row.title.trim();
+            let description = match (artist.is_empty(), title.is_empty()) {
+                (true, true) => base.clone(),
+                (true, false) => title.to_string(),
+                (false, true) => artist.to_string(),
+                (false, false) => format!("{artist} - {title}"),
+            };
+            v.push(crate::shortcuts::ShortcutItem {
+                target: path,
+                base,
+                description,
+            });
+        }
+        v
+    };
+    if items.is_empty() {
+        return Err("所选曲目没有可创建快捷方式的目标".into());
+    }
+    let dir_bg = dir.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        crate::shortcuts::create_many(&dir_bg, &items)
+    })
+    .await
+    .map_err(|e| format!("创建快捷方式任务异常结束: {e}"))??;
+    Ok(ShortcutBatchResult {
+        dir: dir.to_string_lossy().to_string(),
+        created: outcome.created,
+        skipped: outcome.skipped,
+        failed: outcome.failed,
+        errors: outcome.errors,
+    })
 }
 
 /// Read current lyrics for preview: embedded first, else sidecar.

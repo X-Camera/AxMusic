@@ -670,6 +670,9 @@ pub struct AppSettings {
     /// 通知区图标增多向左扩展碰到胶囊时，胶囊会顺势左移避让。
     #[serde(default = "default_taskbar_lyrics_margin")]
     pub taskbar_lyrics_margin: u32,
+    /// 管理页「快捷方式」最近一次选择的目标目录（下次作为对话框默认路径）
+    #[serde(default)]
+    pub shortcut_dir: Option<String>,
 }
 
 /// 任务栏歌词右侧最小留白默认值：让开通知区（托盘图标 + 时钟）并留一点余量。
@@ -727,6 +730,7 @@ impl Default for AppSettings {
             color_scheme: ColorScheme::default(),
             taskbar_lyrics: false,
             taskbar_lyrics_margin: default_taskbar_lyrics_margin(),
+            shortcut_dir: None,
         }
     }
 }

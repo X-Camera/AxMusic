@@ -3,14 +3,15 @@ import { isNil, notNil } from "../../lib/nil";
 import { friendlyErr } from "../../lib/errors";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FolderPlus, FolderSearch, ListPlus, ListRestart, Loader2, Play, Search } from "lucide-react";
+import { FileInput, FolderPlus, FolderSearch, FolderSymlink, Heart, ListPlus, ListRestart, Loader2, Play, Search } from "lucide-react";
 
 import { api, trackRowToAddItem, trackRowToQueueItem } from "../../lib/api";
 import { fieldHit } from "../../lib/textNorm";
 import type { ArchiveStatus, LibraryRoot, LibraryStats, PlaylistAddItem, ScanProgress, ScanResult, TrackRow, TrackSortField } from "../../lib/types";
 import { onLyricsSaved, openLyricsWindow } from "../../lib/lyricsWindow";
-import { promptText } from "../../lib/dialog";
+import { confirmText, promptText } from "../../lib/dialog";
 import { playAllQueue, useApp } from "../../state/useApp";
+import { favKey, useFavorites } from "../../state/useFavorites";
 import { TopBar } from "../../components/TopBar";
 import { TrackTable } from "./TrackTable";
 import { ComparePanel } from "./ComparePanel";
@@ -32,6 +33,7 @@ export function ManagePage() {
   const [tracks, setTracks] = useState<TrackRow[]>([]);
   const [missingOnly, setMissingOnly] = useState(false);
   const [unlinkedOnly, setUnlinkedOnly] = useState(false);
+  const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [query, setQuery] = useState("");
   /** 列表排序：默认曲名升序；点列头切换 */
   const [sortField, setSortField] = useState<TrackSortField>("title");
@@ -42,6 +44,13 @@ export function ManagePage() {
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [toast, setToast] = useState<string | null>(null);
+  /** 批量「外挂 → 内嵌」进行中 */
+  const [embedding, setEmbedding] = useState(false);
+  const [embedProgress, setEmbedProgress] = useState<{ done: number; total: number } | null>(null);
+  /** 批量创建快捷方式进行中 */
+  const [shortcutting, setShortcutting] = useState(false);
+  /** 喜爱对照键（过滤「仅喜爱」用；随切换心形实时变化） */
+  const favKeys = useFavorites((s) => s.keys);
   const [scrapeTrack, setScrapeTrack] = useState<TrackRow | null>(null);
   const [pickerItems, setPickerItems] = useState<PlaylistAddItem[] | null>(null);
   const [compareId, setCompareId] = useState<number | null>(null);
@@ -106,8 +115,29 @@ export function ManagePage() {
     [sortField],
   );
 
-  // 歌词子窗口保存后刷新列表
+  // 歌词子窗口保存后刷新列表（批量转内嵌结束后也发同一事件，只刷一次）
   useEffect(() => onLyricsSaved(() => void reloadTracks()), [reloadTracks]);
+
+  // 喜爱对照键：过滤「仅喜爱」与心形共用同一份数据
+  useEffect(() => {
+    void useFavorites.getState().ensure();
+  }, []);
+
+  // 批量转内嵌进度（逐批发事件，避免大选择时无反馈）
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen<{ done: number; total: number }>("lyrics://embed-progress", (e) => {
+      if (!cancelled) setEmbedProgress(e.payload);
+    }).then((f) => {
+      if (cancelled) f();
+      else unlisten = f;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     void reloadRoot();
@@ -144,16 +174,19 @@ export function ManagePage() {
 
   const filtered = useMemo(() => {
     const q = query.trim();
-    if (!q) return tracks;
-    return tracks.filter(
-      (t) =>
+    return tracks.filter((t) => {
+      // 喜爱按路径对照（正斜杠 + 小写），与任意歌曲列表的心形同口径
+      if (favoriteOnly && !favKeys.has(favKey(t.path))) return false;
+      if (!q) return true;
+      return (
         fieldHit(t.title, q) ||
         fieldHit(t.artist, q) ||
         fieldHit(t.album, q) ||
         fieldHit(t.filename, q) ||
-        fieldHit(t.path, q),
-    );
-  }, [tracks, query]);
+        fieldHit(t.path, q)
+      );
+    });
+  }, [tracks, query, favoriteOnly, favKeys]);
 
   /** 边栏底部操作对象：优先多选，否则当前激活行 */
   const actionTracks = useMemo(() => {
@@ -169,6 +202,12 @@ export function ManagePage() {
   const activeTrack = useMemo(
     () => (notNil(compareId) ? (filtered.find((t) => t.id === compareId) ?? null) : null),
     [filtered, compareId],
+  );
+
+  /** 批量转内嵌候选：有外挂、尚未内嵌（已有内嵌不覆盖） */
+  const embedCandidates = useMemo(
+    () => actionTracks.filter((t) => t.has_lrc && !t.has_lyrics),
+    [actionTracks],
   );
 
   async function onInit(mode: "new" | "existing") {
@@ -232,6 +271,69 @@ export function ManagePage() {
     setPickerItems(actionTracks.map(trackRowToAddItem));
   }
 
+  /** 批量：为所选歌曲在指定目录创建快捷方式（便于整目录上传手机） */
+  async function onShortcutAction() {
+    if (shortcutting || actionTracks.length === 0) return;
+    const settings = await api.getSettings().catch(() => null);
+    const dir = await open({
+      directory: true,
+      multiple: false,
+      title: "选择快捷方式保存目录",
+      defaultPath: settings?.shortcut_dir ?? undefined,
+    });
+    if (!dir || Array.isArray(dir)) return;
+    setShortcutting(true);
+    setError(null);
+    setToast(null);
+    try {
+      const r = await api.createTrackShortcuts(
+        actionTracks.map((t) => t.id),
+        dir,
+      );
+      // 记住目标目录，下次对话框默认打开
+      void api.updateSettings({ shortcut_dir: dir }).catch(() => undefined);
+      const parts = [`已创建 ${r.created} 个快捷方式`];
+      if (r.skipped > 0) parts.push(`已存在跳过 ${r.skipped} 首`);
+      if (r.failed > 0) parts.push(`失败 ${r.failed} 首`);
+      setToast(parts.join(" · ") + (r.errors.length > 0 ? `。${r.errors[0]}` : ""));
+    } catch (e) {
+      setError(friendlyErr(e));
+    } finally {
+      setShortcutting(false);
+    }
+  }
+
+  /** 批量：外挂 .lrc → 文件标签内嵌（已有内嵌跳过，外挂保留） */
+  async function onEmbedLyricsAction() {
+    if (embedding || embedCandidates.length === 0) return;
+    const skipped = actionTracks.length - embedCandidates.length;
+    const ok = await confirmText(
+      "批量转为内嵌歌词",
+      `将把所选 ${embedCandidates.length} 首曲目的外挂 .lrc 写入文件标签${
+        skipped > 0 ? `；其余 ${skipped} 首无外挂或已内嵌，自动跳过` : ""
+      }。外挂文件保留不删，已有内嵌歌词不会被覆盖。`,
+    );
+    if (!ok) return;
+    setEmbedding(true);
+    setEmbedProgress({ done: 0, total: embedCandidates.length });
+    setError(null);
+    setToast(null);
+    try {
+      const r = await api.lyricsEmbedSidecarBatch(embedCandidates.map((t) => t.id));
+      const parts = [`已内嵌 ${r.embedded} 首`];
+      if (r.skipped_embedded > 0) parts.push(`已有内嵌跳过 ${r.skipped_embedded} 首`);
+      if (r.skipped_no_sidecar > 0) parts.push(`无外挂 ${r.skipped_no_sidecar} 首`);
+      if (r.skipped_empty > 0) parts.push(`空歌词跳过 ${r.skipped_empty} 首`);
+      if (r.failed > 0) parts.push(`失败 ${r.failed} 首`);
+      setToast(parts.join(" · ") + (r.errors.length > 0 ? `。${r.errors[0]}` : ""));
+    } catch (e) {
+      setError(friendlyErr(e));
+    } finally {
+      setEmbedding(false);
+      setEmbedProgress(null);
+    }
+  }
+
   // ── wizard ─────────────────────────────────────────────────────
   if (root === undefined) {
     return (
@@ -269,7 +371,7 @@ export function ManagePage() {
     );
   }
 
-  /** 表格空态：故障 / 搜索无结果 / 真空库 三种分开 */
+  /** 表格空态：故障 / 筛选或搜索无结果 / 真空库 三种分开 */
   function renderEmptyPane() {
     if (error) {
       return (
@@ -281,10 +383,16 @@ export function ManagePage() {
         </div>
       );
     }
-    if (tracks.length > 0) {
+    if (tracks.length > 0 || (stats && stats.total_tracks > 0)) {
+      const q = query.trim();
+      const msg = q
+        ? `没有匹配「${q}」的曲目`
+        : favoriteOnly && !missingOnly && !unlinkedOnly
+          ? "还没有标为喜爱的曲目（点行内心形即可标记）"
+          : "没有符合当前筛选的曲目";
       return (
         <div className="empty-state">
-          <p className="muted">没有匹配「{query}」的曲目</p>
+          <p className="muted">{msg}</p>
         </div>
       );
     }
@@ -310,10 +418,14 @@ export function ManagePage() {
             <div className="manage-root mono tertiary" title={root.path}>
               库根：{root.path}
             </div>
-            <button className="btn" onClick={() => void onChangeRoot()}>
+            <button className="btn" disabled={embedding} onClick={() => void onChangeRoot()}>
               更换库根
             </button>
-            <button className="btn btn-primary" disabled={scanning} onClick={() => void onRefresh()}>
+            <button
+              className="btn btn-primary"
+              disabled={scanning || embedding}
+              onClick={() => void onRefresh()}
+            >
               {scanning ? <Loader2 size={15} className="spin" /> : <ListRestart size={15} />}
               {scanning ? "扫描中…" : "刷新扫描"}
             </button>
@@ -343,6 +455,18 @@ export function ManagePage() {
             </div>
             <div className="manage-chips">
               <button
+                className={`chip${favoriteOnly ? " active" : ""}`}
+                onClick={() => setFavoriteOnly((v) => !v)}
+                title="只显示标了喜爱的歌曲（行内心形）"
+              >
+                <Heart
+                  size={12}
+                  fill={favoriteOnly ? "currentColor" : "none"}
+                  strokeWidth={favoriteOnly ? 0 : 1.75}
+                />
+                仅喜爱
+              </button>
+              <button
                 className={`chip${missingOnly ? " active" : ""}`}
                 onClick={() => setMissingOnly((v) => !v)}
               >
@@ -361,6 +485,9 @@ export function ManagePage() {
                   ? ` · 仅显示前 ${tracks.length} 首（库共 ${stats.total_tracks} 首）`
                   : ""}
                 {progress && scanning ? ` · ${progress.scanned}/${progress.totalFiles}` : ""}
+                {embedProgress && embedding
+                  ? ` · 转内嵌 ${embedProgress.done}/${embedProgress.total}`
+                  : ""}
                 {lastScan
                   ? ` · 新增 ${lastScan.added} 更新 ${lastScan.updated} 失败 ${lastScan.errors}`
                   : ""}
@@ -374,6 +501,17 @@ export function ManagePage() {
                 className="scan-fill"
                 style={{
                   width: `${progress ? (progress.scanned / Math.max(progress.totalFiles, 1)) * 100 : 8}%`,
+                }}
+              />
+            </div>
+          )}
+
+          {embedding && embedProgress && (
+            <div className="scan-bar">
+              <div
+                className="scan-fill"
+                style={{
+                  width: `${(embedProgress.done / Math.max(embedProgress.total, 1)) * 100}%`,
                 }}
               />
             </div>
@@ -467,6 +605,40 @@ export function ManagePage() {
                   onClick={() => onPlaylistAction()}
                 >
                   <ListPlus size={15} /> 歌单
+                </button>
+                <button
+                  className="btn"
+                  disabled={embedCandidates.length === 0 || embedding || scanning}
+                  title={
+                    embedding
+                      ? `正在写入 ${embedProgress?.done ?? 0}/${embedProgress?.total ?? embedCandidates.length}`
+                      : embedCandidates.length === 0
+                        ? "所选曲目没有待转的外挂歌词（已内嵌或没有 .lrc）"
+                        : `把 ${embedCandidates.length} 首的外挂 .lrc 写入文件标签（已有内嵌不覆盖，外挂保留）`
+                  }
+                  onClick={() => void onEmbedLyricsAction()}
+                >
+                  {embedding ? <Loader2 size={15} className="spin" /> : <FileInput size={15} />}
+                  转内嵌
+                </button>
+                <button
+                  className="btn"
+                  disabled={actionTracks.length === 0 || shortcutting}
+                  title={
+                    shortcutting
+                      ? "正在创建快捷方式…"
+                      : actionTracks.length === 0
+                        ? "先选中歌曲，再创建快捷方式到指定目录"
+                        : `为所选 ${actionTracks.length} 首歌曲在指定目录创建快捷方式（便于批量上传手机）`
+                  }
+                  onClick={() => void onShortcutAction()}
+                >
+                  {shortcutting ? (
+                    <Loader2 size={15} className="spin" />
+                  ) : (
+                    <FolderSymlink size={15} />
+                  )}
+                  快捷方式
                 </button>
               </div>
             </>

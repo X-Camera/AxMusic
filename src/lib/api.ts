@@ -252,6 +252,17 @@ export const api = {
       trackId: trackId && trackId > 0 ? trackId : null,
       path: path ?? null,
     }),
+  /** 批量外挂 .lrc → 内嵌（已有内嵌跳过；进度经 lyrics://embed-progress 推送） */
+  lyricsEmbedSidecarBatch: (trackIds: number[]) =>
+    invoke<import("./types").LyricsEmbedBatchResult>("lyrics_embed_sidecar_batch", {
+      trackIds,
+    }),
+  /** 批量创建歌曲快捷方式（.lnk）到指定目录，便于整目录上传手机 */
+  createTrackShortcuts: (trackIds: number[], targetDir: string) =>
+    invoke<import("./types").ShortcutBatchResult>("create_track_shortcuts", {
+      trackIds,
+      targetDir,
+    }),
   lyricsCurrent: (trackId: number | null, path?: string | null) =>
     invoke<import("./types").LyricsCurrent>("lyrics_current", {
       trackId: trackId && trackId > 0 ? trackId : null,

@@ -277,6 +277,8 @@ export interface AppSettings {
   taskbar_lyrics: boolean;
   /** 任务栏歌词胶囊右缘距屏幕右缘（逻辑像素，固定不随托盘图标增减跳动） */
   taskbar_lyrics_margin: number;
+  /** 创建歌曲快捷方式的最近目标目录（下次对话框默认路径） */
+  shortcut_dir: string | null;
 }
 
 export type SideVizKind =
@@ -660,6 +662,34 @@ export interface LyricsBatch {
   source: string;
   items: LyricsCandidate[];
   error?: string;
+}
+
+/** 批量创建歌曲快捷方式（.lnk）结果（管理页多选操作） */
+export interface ShortcutBatchResult {
+  /** 目标目录 */
+  dir: string;
+  created: number;
+  /** 已存在指向同一歌曲的快捷方式，跳过 */
+  skipped: number;
+  failed: number;
+  /** 失败明细（最多 20 条） */
+  errors: string[];
+}
+
+/** 批量「外挂 .lrc → 内嵌」结果（管理页多选操作） */
+export interface LyricsEmbedBatchResult {
+  /** 实际处理的曲目数（去重后仍存在于库中的） */
+  total: number;
+  embedded: number;
+  /** 已有内嵌歌词，跳过（不覆盖） */
+  skipped_embedded: number;
+  /** 没有外挂 .lrc */
+  skipped_no_sidecar: number;
+  /** 外挂 .lrc 为空 */
+  skipped_empty: number;
+  failed: number;
+  /** 失败明细（最多 20 条） */
+  errors: string[];
 }
 
 export interface PlaylistSummary {
