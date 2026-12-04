@@ -2213,17 +2213,22 @@ pub fn lyrics_embed_sidecar(
     Ok("已内嵌到文件标签（外挂 .lrc 保留未删）".into())
 }
 
-/// 批量「外挂 .lrc → 内嵌标签」结果。
+/// 批量「标准化内嵌歌词」结果。
 #[derive(Debug, Default, Serialize)]
 pub struct LyricsEmbedBatchResult {
     /// 实际处理的曲目数（去重后仍存在于库中的）
     pub total: usize,
+    /// 原先没有内嵌 → 从外挂 .lrc 新写入
     pub embedded: usize,
-    /// 已有内嵌歌词，跳过（不覆盖）
-    pub skipped_embedded: usize,
-    /// 没有外挂 .lrc
-    pub skipped_no_sidecar: usize,
-    /// 外挂 .lrc 为空
+    /// 已有内嵌但格式不规范（换行/时间戳/键名等）→ 按规范重写
+    pub rewritten: usize,
+    /// 已有内嵌且已规范，跳过
+    pub skipped_standard: usize,
+    /// 已规范但纯文本无时间轴（车机可能不显示），且没有可升级的同步外挂
+    pub skipped_plain: usize,
+    /// 既无内嵌也无外挂
+    pub skipped_no_source: usize,
+    /// 歌词源为空
     pub skipped_empty: usize,
     pub failed: usize,
     /// 失败明细（最多 20 条）
@@ -2240,8 +2245,10 @@ fn push_embed_error(errors: &mut Vec<String>, path: &Path, msg: &str) {
     }
 }
 
-/// 批量把所选曲目的外挂歌词内嵌进文件标签（管理页多选 →「转内嵌」）。
-/// 已有内嵌歌词的曲目跳过，不覆盖；外挂 .lrc 保留不删。
+/// 批量把所选曲目的内嵌歌词标准化写入（管理页多选 →「转内嵌」）。
+/// 逐首检查现状：已规范跳过；不规范把现有歌词按规范重写（清掉旧键、统一
+/// LF/时间戳/键名，MP3 写 USLT）；没有内嵌但有外挂 .lrc 的写入内嵌。
+/// 外挂 .lrc 保留不删；写后回读校验，校验不过记失败（不再盲标 has_lyrics）。
 /// 写文件在独立线程 + 独立 DB 连接中完成（不占主锁），逐批发
 /// `lyrics://embed-progress` { done, total }；全部结束后发一次 `lyrics://saved`
 /// 让管理表/歌词视图刷新（不逐首广播，避免事件风暴）。
@@ -2252,8 +2259,8 @@ pub async fn lyrics_embed_sidecar_batch(
     track_ids: Vec<i64>,
 ) -> Result<LyricsEmbedBatchResult, String> {
     let root = require_library_root(&state)?;
-    // 锁内只取目标（路径/歌手/歌名/已有内嵌），磁盘 IO 全部放到锁外
-    let targets: Vec<(i64, String, String, String, bool)> = {
+    // 锁内只取目标（路径/歌手/歌名），磁盘 IO 全部放到锁外
+    let targets: Vec<(i64, String, String, String)> = {
         let guard = require_db(&state)?;
         let db = db_ref(&guard)?;
         let mut seen = std::collections::HashSet::new();
@@ -2268,7 +2275,7 @@ pub async fn lyrics_embed_sidecar_batch(
             if !is_audio_path(Path::new(&row.path)) {
                 continue;
             }
-            v.push((id, row.path, row.artist, row.title, row.has_lyrics));
+            v.push((id, row.path, row.artist, row.title));
         }
         v
     };
@@ -2286,54 +2293,102 @@ pub async fn lyrics_embed_sidecar_batch(
             total,
             ..Default::default()
         };
-        for (i, (id, path, artist, title, has_lyrics)) in targets.into_iter().enumerate() {
+        for (i, (id, path, artist, title)) in targets.into_iter().enumerate() {
             let p = PathBuf::from(&path);
-            if has_lyrics {
-                out.skipped_embedded += 1;
-            } else {
-                let a = (!artist.is_empty()).then_some(artist.as_str());
-                let t = (!title.is_empty()).then_some(title.as_str());
-                if !lyrics::lrc_exists(&p, a, t) {
-                    out.skipped_no_sidecar += 1;
-                } else {
-                    match lyrics::read_sidecar(&p, a, t) {
-                        Err(e) => {
-                            out.failed += 1;
-                            push_embed_error(&mut out.errors, &p, &format!("{e:#}"));
-                        }
-                        Ok(text) if text.trim().is_empty() => out.skipped_empty += 1,
-                        Ok(text) => match crate::tagger::write_track(
-                            &p,
-                            &[crate::scraper::FieldChange {
-                                field: "lyrics".into(),
-                                old: String::new(),
-                                new: text,
-                            }],
-                            None,
-                            "",
-                            "",
-                        ) {
-                            Ok(()) => {
-                                out.embedded += 1;
-                                if let Some(db) = db.as_ref() {
-                                    let meta = std::fs::metadata(&p).ok();
-                                    let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
-                                    let mtime = meta
-                                        .and_then(|m| m.modified().ok())
-                                        .and_then(|t| {
-                                            t.duration_since(std::time::UNIX_EPOCH).ok()
-                                        })
-                                        .map(|d| d.as_secs() as i64)
-                                        .unwrap_or(0);
-                                    let _ = db.mark_lyrics_embedded(id, size, mtime);
-                                }
-                            }
-                            Err(e) => {
-                                out.failed += 1;
-                                push_embed_error(&mut out.errors, &p, &format!("{e:#}"));
-                            }
-                        },
+            let a = (!artist.is_empty()).then_some(artist.as_str());
+            let t = (!title.is_empty()).then_some(title.as_str());
+
+            let embedded = lyrics::embedded_lyrics(&p).ok().flatten();
+            let sidecar = if lyrics::lrc_exists(&p, a, t) {
+                match lyrics::read_sidecar(&p, a, t) {
+                    Ok(s) if s.trim().is_empty() => None,
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        out.failed += 1;
+                        push_embed_error(&mut out.errors, &p, &format!("{e:#}"));
+                        continue;
                     }
+                }
+            } else {
+                None
+            };
+
+            // 选写入源：内嵌优先；内嵌是纯文本而外挂带时间戳时用外挂升级
+            let source = match &embedded {
+                Some(em) => {
+                    let embedded_synced = lyrics::lrc_has_timestamps(&em.text);
+                    let sidecar_synced =
+                        sidecar.as_deref().filter(|s| lyrics::lrc_has_timestamps(s));
+                    // 已规范且没有「纯文本换同步」的升级机会 → 跳过
+                    if em.standard && (embedded_synced || sidecar_synced.is_none()) {
+                        if embedded_synced {
+                            out.skipped_standard += 1;
+                        } else {
+                            out.skipped_plain += 1;
+                        }
+                        continue;
+                    }
+                    match sidecar_synced {
+                        Some(s) if !embedded_synced => s.to_string(),
+                        _ => em.text.clone(),
+                    }
+                }
+                None => match &sidecar {
+                    Some(s) => s.clone(),
+                    None => {
+                        out.skipped_no_source += 1;
+                        continue;
+                    }
+                },
+            };
+
+            let text = lyrics::normalize_lrc(&source);
+            if text.trim().is_empty() {
+                out.skipped_empty += 1;
+                continue;
+            }
+            match crate::tagger::write_track(
+                &p,
+                &[crate::scraper::FieldChange {
+                    field: "lyrics".into(),
+                    old: String::new(),
+                    new: text.clone(),
+                }],
+                None,
+                "",
+                "",
+            ) {
+                Ok(()) => {
+                    // 回读校验：防止再次出现「标记成功但文件里没有」的假成功
+                    let verified = lyrics::read_embedded(&p)
+                        .ok()
+                        .flatten()
+                        .map(|written| written == text)
+                        .unwrap_or(false);
+                    if !verified {
+                        out.failed += 1;
+                        push_embed_error(&mut out.errors, &p, "写后校验失败：回读不到刚写入的歌词");
+                        continue;
+                    }
+                    if embedded.is_some() {
+                        out.rewritten += 1;
+                    } else {
+                        out.embedded += 1;
+                    }
+                    if let Some(db) = db.as_ref() {
+                        let meta = std::fs::metadata(&p).ok();
+                        let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
+                        let mtime = meta
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let _ = db.mark_lyrics_embedded(id, size, mtime);
+                    }
+                }
+                Err(e) => {
+                    out.failed += 1;
+                    push_embed_error(&mut out.errors, &p, &format!("{e:#}"));
                 }
             }
             let done = i + 1;

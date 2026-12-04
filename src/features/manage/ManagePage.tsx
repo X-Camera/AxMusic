@@ -204,11 +204,8 @@ export function ManagePage() {
     [filtered, compareId],
   );
 
-  /** 批量转内嵌候选：有外挂、尚未内嵌（已有内嵌不覆盖） */
-  const embedCandidates = useMemo(
-    () => actionTracks.filter((t) => t.has_lrc && !t.has_lyrics),
-    [actionTracks],
-  );
+  /** 批量转内嵌对象：所有所选曲目（后端逐首检查内嵌格式，已规范的自动跳过） */
+  const embedCandidates = actionTracks;
 
   async function onInit(mode: "new" | "existing") {
     setError(null);
@@ -303,15 +300,12 @@ export function ManagePage() {
     }
   }
 
-  /** 批量：外挂 .lrc → 文件标签内嵌（已有内嵌跳过，外挂保留） */
+  /** 批量：检查并标准化内嵌歌词（已规范跳过，不规范重写，无内嵌则从外挂写入） */
   async function onEmbedLyricsAction() {
     if (embedding || embedCandidates.length === 0) return;
-    const skipped = actionTracks.length - embedCandidates.length;
     const ok = await confirmText(
-      "批量转为内嵌歌词",
-      `将把所选 ${embedCandidates.length} 首曲目的外挂 .lrc 写入文件标签${
-        skipped > 0 ? `；其余 ${skipped} 首无外挂或已内嵌，自动跳过` : ""
-      }。外挂文件保留不删，已有内嵌歌词不会被覆盖。`,
+      "标准化内嵌歌词",
+      `将检查所选 ${embedCandidates.length} 首曲目的内嵌歌词：已规范的跳过；格式不规范（换行/时间戳/键名等）的按标准格式重写；没有内嵌但有外挂 .lrc 的写入内嵌。外挂文件保留不删。`,
     );
     if (!ok) return;
     setEmbedding(true);
@@ -320,12 +314,18 @@ export function ManagePage() {
     setToast(null);
     try {
       const r = await api.lyricsEmbedSidecarBatch(embedCandidates.map((t) => t.id));
-      const parts = [`已内嵌 ${r.embedded} 首`];
-      if (r.skipped_embedded > 0) parts.push(`已有内嵌跳过 ${r.skipped_embedded} 首`);
-      if (r.skipped_no_sidecar > 0) parts.push(`无外挂 ${r.skipped_no_sidecar} 首`);
+      const parts: string[] = [];
+      if (r.embedded > 0) parts.push(`新内嵌 ${r.embedded} 首`);
+      if (r.rewritten > 0) parts.push(`重写规范 ${r.rewritten} 首`);
+      if (r.skipped_standard > 0) parts.push(`已规范跳过 ${r.skipped_standard} 首`);
+      if (r.skipped_plain > 0) parts.push(`纯文本无时间轴 ${r.skipped_plain} 首`);
+      if (r.skipped_no_source > 0) parts.push(`无歌词源 ${r.skipped_no_source} 首`);
       if (r.skipped_empty > 0) parts.push(`空歌词跳过 ${r.skipped_empty} 首`);
       if (r.failed > 0) parts.push(`失败 ${r.failed} 首`);
-      setToast(parts.join(" · ") + (r.errors.length > 0 ? `。${r.errors[0]}` : ""));
+      setToast(
+        (parts.join(" · ") || "所选曲目无需处理") +
+          (r.errors.length > 0 ? `。${r.errors[0]}` : ""),
+      );
     } catch (e) {
       setError(friendlyErr(e));
     } finally {
@@ -611,10 +611,10 @@ export function ManagePage() {
                   disabled={embedCandidates.length === 0 || embedding || scanning}
                   title={
                     embedding
-                      ? `正在写入 ${embedProgress?.done ?? 0}/${embedProgress?.total ?? embedCandidates.length}`
+                      ? `正在处理 ${embedProgress?.done ?? 0}/${embedProgress?.total ?? embedCandidates.length}`
                       : embedCandidates.length === 0
-                        ? "所选曲目没有待转的外挂歌词（已内嵌或没有 .lrc）"
-                        : `把 ${embedCandidates.length} 首的外挂 .lrc 写入文件标签（已有内嵌不覆盖，外挂保留）`
+                        ? "先选中歌曲，再检查/规范化内嵌歌词"
+                        : `检查所选 ${embedCandidates.length} 首的内嵌歌词：已规范跳过，不规范按标准格式重写，无内嵌则写入外挂 .lrc`
                   }
                   onClick={() => void onEmbedLyricsAction()}
                 >

@@ -199,18 +199,221 @@ pub fn read_sidecar(audio_path: &Path, artist: Option<&str>, title: Option<&str>
 }
 
 // ── embedded lyrics (via lofty) ────────────────────────────────────
+//
+// 写读契约（以库内车机可显示的《晴天》为基准，最保守形态）：
+// - FLAC/Ogg/MP4 用 `LYRICS`（MP4 为 ©lyr）；MP3/ID3v2 必须用 USLT 帧
+//   （lofty 的 `ItemKey::UnsyncLyrics`——`Lyrics` 键在 ID3v2 会被静默丢弃）
+// - 文本统一 LF、去 BOM、时间戳归一为 `[mm:ss.xx]`（冒号/三位小数自动转换）
+// - 同一文件只保留一个歌词项；写入前清掉 LYRICS/UNSYNCEDLYRICS 旧键
+
+use lofty::file::TaggedFileExt;
+use lofty::probe::Probe;
+use lofty::tag::{ItemKey, Tag, TagType};
+
+fn is_lyrics_key(key: ItemKey) -> bool {
+    matches!(key, ItemKey::Lyrics | ItemKey::UnsyncLyrics)
+}
+
+/// 规范写入时使用的歌词键：ID3v2 用 USLT（UnsyncLyrics），其余格式用 LYRICS/©lyr。
+fn canonical_lyrics_key(tag_type: TagType) -> ItemKey {
+    match tag_type {
+        TagType::Id3v2 => ItemKey::UnsyncLyrics,
+        _ => ItemKey::Lyrics,
+    }
+}
+
+/// 标签里的歌词原文（优先 LYRICS，其次 USLT/UNSYNCEDLYRICS；空串视为没有）。
+pub(crate) fn tag_lyrics_text(tag: &Tag) -> Option<&str> {
+    [ItemKey::Lyrics, ItemKey::UnsyncLyrics]
+        .into_iter()
+        .filter_map(|k| tag.get_string(k))
+        .find(|s| !s.trim().is_empty())
+}
+
+/// 标签里现存的歌词项键（两项都可能出现，用于清除与规范判断）。
+pub(crate) fn tag_lyrics_keys(tag: &Tag) -> Vec<ItemKey> {
+    tag.items()
+        .map(|i| i.key())
+        .filter(|k| is_lyrics_key(*k))
+        .collect()
+}
+
+/// 内嵌歌词现状：原文 + 是否已完全规范（键名规范、单一项、文本可直接给车机用）。
+#[derive(Debug)]
+pub struct EmbeddedLyrics {
+    pub text: String,
+    pub standard: bool,
+}
+
+/// 读取内嵌歌词并判定格式是否规范。
+pub fn embedded_lyrics(audio_path: &Path) -> Result<Option<EmbeddedLyrics>> {
+    let tagged = Probe::open(audio_path)?.read()?;
+    let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
+        return Ok(None);
+    };
+    let Some(text) = tag_lyrics_text(tag) else {
+        return Ok(None);
+    };
+    let keys = tag_lyrics_keys(tag);
+    let keys_ok = keys.len() == 1 && keys[0] == canonical_lyrics_key(tag.tag_type());
+    Ok(Some(EmbeddedLyrics {
+        standard: keys_ok && normalize_lrc(text) == text,
+        text: text.to_string(),
+    }))
+}
 
 /// Read embedded lyrics text (LYRICS / USLT / ©lyr) if present.
 pub fn read_embedded(audio_path: &Path) -> Result<Option<String>> {
-    use lofty::file::TaggedFileExt;
-    use lofty::probe::Probe;
-    use lofty::tag::ItemKey;
-
     let tagged = Probe::open(audio_path)?.read()?;
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
-    let Some(tag) = tag else { return Ok(None) };
-    Ok(tag
-        .get_string(ItemKey::Lyrics)
-        .map(|s| s.to_string())
-        .filter(|s| !s.trim().is_empty()))
+    Ok(tag.and_then(tag_lyrics_text).map(|s| s.to_string()))
+}
+
+// ── LRC 规范化 ─────────────────────────────────────────────────────
+
+/// 识别行首（给定位置）的 `[mm:ss(.|:)ff]` 时间戳，返回（消耗字节数, 规范形式）。
+/// 秒必须两位；小数 1-3 位，三位按四舍五入折到百分秒并进位。
+fn parse_time_tag(s: &str) -> Option<(usize, String)> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1;
+    let mm_start = i;
+    while i < b.len() && b[i].is_ascii_digit() && i - mm_start < 2 {
+        i += 1;
+    }
+    if i == mm_start || b.get(i) != Some(&b':') {
+        return None;
+    }
+    let mm: u32 = s[mm_start..i].parse().ok()?;
+    i += 1;
+    let ss_start = i;
+    while i < b.len() && b[i].is_ascii_digit() && i - ss_start < 2 {
+        i += 1;
+    }
+    if i - ss_start != 2 {
+        return None;
+    }
+    let mut ss: u32 = s[ss_start..i].parse().ok()?;
+    if ss >= 60 {
+        return None;
+    }
+    let mut cs: u32 = 0;
+    if matches!(b.get(i), Some(b'.') | Some(b':')) {
+        i += 1;
+        let f_start = i;
+        while i < b.len() && b[i].is_ascii_digit() && i - f_start < 3 {
+            i += 1;
+        }
+        let n = i - f_start;
+        if n == 0 {
+            return None;
+        }
+        let f: u32 = s[f_start..i].parse().ok()?;
+        cs = match n {
+            1 => f * 10,
+            2 => f,
+            _ => (f + 5) / 10,
+        };
+    }
+    if b.get(i) != Some(&b']') {
+        return None;
+    }
+    i += 1;
+    let mut mm = mm;
+    if cs >= 100 {
+        cs -= 100;
+        ss += 1;
+        if ss >= 60 {
+            ss -= 60;
+            mm += 1;
+        }
+    }
+    Some((i, format!("[{mm:02}:{ss:02}.{cs:02}]")))
+}
+
+/// 把一行里所有可识别的时间戳替换为规范形式，其余原样保留。
+fn canonicalize_timestamps(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = rest.find('[') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some((used, canon)) = parse_time_tag(tail) {
+            out.push_str(&canon);
+            rest = &tail[used..];
+        } else {
+            out.push('[');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 规范化 LRC 文本：去 BOM、统一 LF、每行去行尾空白、时间戳归一为 `[mm:ss.xx]`、
+/// 去文末空行。对已规范的文本幂等。
+pub fn normalize_lrc(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let unified = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(unified.len());
+    for (idx, line) in unified.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&canonicalize_timestamps(line.trim_end()));
+    }
+    out.trim_end().to_string()
+}
+
+/// 文本里是否含至少一个可识别的时间戳（判断纯文本/同步歌词）。
+pub fn lrc_has_timestamps(text: &str) -> bool {
+    text.lines().any(|line| {
+        let mut rest = line;
+        while let Some(pos) = rest.find('[') {
+            if parse_time_tag(&rest[pos..]).is_some() {
+                return true;
+            }
+            rest = &rest[pos + 1..];
+        }
+        false
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_lrc_unifies_endings_and_timestamps() {
+        let raw = "\u{feff}[ti:晴天]\r\n[ar:周杰伦]\r[00:00.40]晴天 - 周杰伦 \r\n\
+                   [00:12.345]词\r\n[00:59.999]曲\n[1:02:05]旧式冒号\n";
+        let out = normalize_lrc(raw);
+        assert_eq!(
+            out,
+            "[ti:晴天]\n[ar:周杰伦]\n[00:00.40]晴天 - 周杰伦\n\
+             [00:12.35]词\n[01:00.00]曲\n[01:02.05]旧式冒号"
+        );
+        assert_eq!(normalize_lrc(&out), out, "规范化应幂等");
+        assert!(lrc_has_timestamps(&out));
+        assert!(!lrc_has_timestamps("[ti:x]\n纯文本"));
+    }
+
+    #[test]
+    fn normalize_lrc_keeps_plain_text() {
+        let raw = "第一行\r\n\r\n第二行  \r\n";
+        assert_eq!(normalize_lrc(raw), "第一行\n\n第二行");
+    }
+
+    #[test]
+    fn time_tag_edge_cases() {
+        assert_eq!(canonicalize_timestamps("[00:30]"), "[00:30.00]");
+        assert_eq!(canonicalize_timestamps("[00:30.5]"), "[00:30.50]");
+        assert_eq!(canonicalize_timestamps("[00:30.345]"), "[00:30.35]");
+        assert_eq!(canonicalize_timestamps("[99:59.99]尾"), "[99:59.99]尾");
+        // 无法识别的方括号内容原样保留
+        assert_eq!(canonicalize_timestamps("[offset:0][ti:x]"), "[offset:0][ti:x]");
+        assert_eq!(canonicalize_timestamps("[0:5.00]"), "[0:5.00]");
+    }
 }

@@ -270,10 +270,8 @@ pub fn read_track(path: &Path) -> Result<TrackRow> {
         // Any picture counts as cover for status chip
         row.has_cover = !tag.pictures().is_empty();
 
-        row.has_lyrics = tag
-            .get_string(ItemKey::Lyrics)
-            .map(|s| !s.is_empty())
-            .unwrap_or(false);
+        // LYRICS / UNSYNCEDLYRICS / USLT 任一算有内嵌（读法与歌词模块一致）
+        row.has_lyrics = crate::lyrics::tag_lyrics_text(tag).is_some();
 
         // MBID values (used for catalog matching) — recording first, then track id.
         row.mb_recording_mbid = tag

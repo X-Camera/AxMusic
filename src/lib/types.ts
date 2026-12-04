@@ -676,16 +676,21 @@ export interface ShortcutBatchResult {
   errors: string[];
 }
 
-/** 批量「外挂 .lrc → 内嵌」结果（管理页多选操作） */
+/** 批量「标准化内嵌歌词」结果（管理页多选操作） */
 export interface LyricsEmbedBatchResult {
   /** 实际处理的曲目数（去重后仍存在于库中的） */
   total: number;
+  /** 原先没有内嵌 → 从外挂 .lrc 新写入 */
   embedded: number;
-  /** 已有内嵌歌词，跳过（不覆盖） */
-  skipped_embedded: number;
-  /** 没有外挂 .lrc */
-  skipped_no_sidecar: number;
-  /** 外挂 .lrc 为空 */
+  /** 已有内嵌但格式不规范（换行/时间戳/键名等）→ 按规范重写 */
+  rewritten: number;
+  /** 已有内嵌且已规范，跳过 */
+  skipped_standard: number;
+  /** 已规范但纯文本无时间轴（车机可能不显示），且没有可升级的同步外挂 */
+  skipped_plain: number;
+  /** 既无内嵌也无外挂 */
+  skipped_no_source: number;
+  /** 歌词源为空 */
   skipped_empty: number;
   failed: number;
   /** 失败明细（最多 20 条） */

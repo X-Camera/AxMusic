@@ -15,11 +15,19 @@ use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, ItemKey};
 use lofty::probe::Probe;
+use lofty::tag::TagType;
 
 use crate::scraper::FieldChange;
 
 /// 显式清空（空值）→ 从标签容器删除该字段
 fn remove_field(tag: &mut lofty::tag::Tag, field: &str) -> Result<()> {
+    if field == "lyrics" {
+        // 歌词有两个旧键都可能存在（LYRICS / UNSYNCEDLYRICS），一并清掉
+        for key in crate::lyrics::tag_lyrics_keys(tag) {
+            tag.remove_key(key);
+        }
+        return Ok(());
+    }
     let key = match field {
         "title" => ItemKey::TrackTitle,
         "artist" => ItemKey::TrackArtist,
@@ -27,7 +35,7 @@ fn remove_field(tag: &mut lofty::tag::Tag, field: &str) -> Result<()> {
         "year" => ItemKey::RecordingDate,
         "album_artist" => ItemKey::AlbumArtist,
         "track_no" => ItemKey::TrackNumber,
-        "lyrics" => ItemKey::Lyrics,
+        "lyrics" => unreachable!("lyrics 在上面单独处理"),
         "release_type" => ItemKey::MusicBrainzReleaseType,
         "musicbrainz_recording" => ItemKey::MusicBrainzRecordingId,
         "musicbrainz_release" => ItemKey::MusicBrainzReleaseId,
@@ -73,7 +81,21 @@ fn apply_change(tag: &mut lofty::tag::Tag, field: &str, new: &str) -> Result<()>
             tag.set_track(n);
         }
         "lyrics" => {
-            tag.insert_text(ItemKey::Lyrics, new.to_string());
+            // 车机兼容的规范形态：文本归一（LF/两位小数/去 BOM），
+            // 键名按格式取（ID3v2 必须 USLT，用 Lyrics 会被 lofty 静默丢弃）
+            let text = crate::lyrics::normalize_lrc(new);
+            for key in crate::lyrics::tag_lyrics_keys(tag) {
+                tag.remove_key(key);
+            }
+            if !text.is_empty() {
+                let inserted = match tag.tag_type() {
+                    TagType::Id3v2 => tag.insert_text(ItemKey::UnsyncLyrics, text),
+                    _ => tag.insert_text(ItemKey::Lyrics, text),
+                };
+                if !inserted {
+                    bail!("该音频格式不支持写入内嵌歌词");
+                }
+            }
         }
         "release_type" => {
             tag.insert_text(ItemKey::MusicBrainzReleaseType, new.to_string());
@@ -213,6 +235,32 @@ mod tests {
         v.extend_from_slice(&data_size.to_le_bytes());
         v.extend(std::iter::repeat(0u8).take(data_size as usize));
         std::fs::write(path, v).unwrap();
+    }
+
+    #[test]
+    fn lyrics_written_to_canonical_key_per_format() {
+        use lofty::tag::{ItemKey, Tag, TagType};
+
+        // ID3v2：必须落 USLT（UnsyncLyrics），Lyrics 会被丢弃
+        let mut id3 = Tag::new(TagType::Id3v2);
+        apply_change(&mut id3, "lyrics", "[00:01.0]旧行\r\n").unwrap();
+        assert_eq!(
+            id3.get_string(ItemKey::UnsyncLyrics),
+            Some("[00:01.00]旧行")
+        );
+        assert!(id3.get(ItemKey::Lyrics).is_none());
+
+        // Vorbis：写 LYRICS，并清掉旧的 UNSYNCEDLYRICS
+        let mut vorbis = Tag::new(TagType::VorbisComments);
+        vorbis.insert_text(ItemKey::UnsyncLyrics, "旧".into());
+        apply_change(&mut vorbis, "lyrics", "[00:01.000]词").unwrap();
+        assert_eq!(vorbis.get_string(ItemKey::Lyrics), Some("[00:01.00]词"));
+        assert!(vorbis.get(ItemKey::UnsyncLyrics).is_none());
+
+        // 清空 → 两个键都删除
+        apply_change(&mut vorbis, "lyrics", "  ").unwrap();
+        assert!(vorbis.get(ItemKey::Lyrics).is_none());
+        assert!(vorbis.get(ItemKey::UnsyncLyrics).is_none());
     }
 
     #[test]

@@ -252,7 +252,7 @@ export const api = {
       trackId: trackId && trackId > 0 ? trackId : null,
       path: path ?? null,
     }),
-  /** 批量外挂 .lrc → 内嵌（已有内嵌跳过；进度经 lyrics://embed-progress 推送） */
+  /** 批量检查并标准化内嵌歌词（已规范跳过、不规范重写、无内嵌则从外挂写入；进度经 lyrics://embed-progress 推送） */
   lyricsEmbedSidecarBatch: (trackIds: number[]) =>
     invoke<import("./types").LyricsEmbedBatchResult>("lyrics_embed_sidecar_batch", {
       trackIds,
