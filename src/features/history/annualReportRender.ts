@@ -1,5 +1,5 @@
 /**
- * 年度报告海报渲染器（Canvas 2D，1080×1920）。
+ * 年度报告海报渲染器（Canvas 2D，支持 16:9 1920×1080 / 1:1 1440×1440 / 9:16 1080×1920）。
  *
  * 预览与导出共用同一套绘制：`t` 为入场动画进度（导出传 1）。
  * 不依赖 React / Tauri，便于独立自检。
@@ -14,20 +14,28 @@ import type {
 
 export const POSTER_W = 1080;
 export const POSTER_H = 1920;
-/** 全部内容总结图默认尺寸（竖版，与报告页同尺寸的单页海报） */
+/** 总结图默认尺寸常量（竖版 9:16，兼容保留） */
 export const SUMMARY_W = 1080;
 export const SUMMARY_H = 1920;
 
-export type SummaryRatio = "9:16" | "1:1" | "16:9";
+export type PosterRatio = "9:16" | "1:1" | "16:9";
+/** @deprecated 统一用 PosterRatio（报告页与总结图共用同一比例） */
+export type SummaryRatio = PosterRatio;
 
-export const SUMMARY_SIZES: Record<SummaryRatio, { w: number; h: number }> = {
+export const POSTER_SIZES: Record<PosterRatio, { w: number; h: number }> = {
   "9:16": { w: 1080, h: 1920 },
   "1:1": { w: 1440, h: 1440 },
   "16:9": { w: 1920, h: 1080 },
 };
 
+export const SUMMARY_SIZES = POSTER_SIZES;
+
+export function getPosterSize(ratio: PosterRatio): { w: number; h: number } {
+  return POSTER_SIZES[ratio] ?? POSTER_SIZES["16:9"];
+}
+
 export function getSummarySize(ratio: SummaryRatio): { w: number; h: number } {
-  return SUMMARY_SIZES[ratio] ?? SUMMARY_SIZES["9:16"];
+  return getPosterSize(ratio);
 }
 
 const M = 88;
@@ -3307,6 +3315,1439 @@ export function renderAnnualSummary(
   }
 }
 
+// ── 宽屏 / 方形报告页通用定位工具（不影响 9:16 原页面）────────────────
+
+type PageFn = (s: Scene) => void;
+
+function chromeAt(ctx: CanvasRenderingContext2D, P: Palette, year: number, m: number, r: number, baselineY: number) {
+  ctx.save();
+  ctx.fillStyle = rgba(P.accent, 1);
+  ctx.beginPath();
+  ctx.arc(m + 5, baselineY - 8, 5, 0, Math.PI * 2);
+  ctx.fill();
+  text(ctx, "AxMusic", m + 22, baselineY, {
+    size: 24,
+    weight: 600,
+    display: true,
+    color: rgba(INK, 0.62),
+  });
+  text(ctx, String(year), r, baselineY, {
+    size: 24,
+    weight: 600,
+    display: true,
+    color: rgba(INK, 0.45),
+    align: "right",
+  });
+  ctx.restore();
+}
+
+function footerAt(
+  ctx: CanvasRenderingContext2D,
+  year: number,
+  index: number,
+  count: number,
+  m: number,
+  r: number,
+  lineY: number,
+  textY: number,
+) {
+  ctx.strokeStyle = "rgba(255,255,255,0.08)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(m, lineY);
+  ctx.lineTo(r, lineY);
+  ctx.stroke();
+  text(ctx, `年度听歌报告 · ${year}`, m, textY, { size: 21, color: rgba(INK, 0.32) });
+  text(ctx, `${pad2(index + 1)} / ${pad2(count)}`, r, textY, {
+    size: 21,
+    color: rgba(INK, 0.32),
+    align: "right",
+    display: true,
+  });
+}
+
+function kickerAt(ctx: CanvasRenderingContext2D, P: Palette, label: string, x: number, y: number, t: number, start: number) {
+  reveal(
+    ctx,
+    t,
+    start,
+    () => {
+      ctx.fillStyle = rgba(P.accent, 1);
+      rr(ctx, x, y, 34, 4, 2);
+      ctx.fill();
+      text(ctx, label, x + 50, y + 9, { size: 26, weight: 600, color: rgba(P.accent, 1) });
+    },
+    16,
+  );
+}
+
+function centerKicker(ctx: CanvasRenderingContext2D, P: Palette, label: string, cx: number, barY: number, t: number, start: number) {
+  reveal(
+    ctx,
+    t,
+    start,
+    () => {
+      ctx.fillStyle = rgba(P.accent, 1);
+      rr(ctx, cx - 17, barY, 34, 4, 2);
+      ctx.fill();
+      text(ctx, label, cx, barY + 50, { size: 26, weight: 600, color: rgba(P.accent, 1), align: "center" });
+    },
+    16,
+  );
+}
+
+function headlineAt(
+  ctx: CanvasRenderingContext2D,
+  titleText: string,
+  x: number,
+  y: number,
+  maxW: number,
+  t: number,
+  start: number,
+  size = 62,
+  align: CanvasTextAlign = "left",
+) {
+  reveal(
+    ctx,
+    t,
+    start,
+    () => {
+      text(ctx, titleText, x, y, {
+        size,
+        weight: 600,
+        display: true,
+        color: rgba(INK, 1),
+        maxWidth: maxW,
+        align,
+      });
+    },
+    22,
+  );
+}
+
+/** 黑胶唱片装饰（封面页共用）：外半径 radius，中心 cx/cy。 */
+function vinylDisc(ctx: CanvasRenderingContext2D, P: Palette, assets: AnnualAssets, coverPath: string | undefined, fallback: string, cx: number, cy: number, radius: number) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.shadowColor = "rgba(0,0,0,0.55)";
+  ctx.shadowBlur = 80;
+  ctx.fillStyle = "#07080c";
+  ctx.fill();
+  ctx.restore();
+
+  const k = radius / 300;
+  for (const ratio of [0.967, 0.907, 0.847, 0.787, 0.727]) {
+    ctx.strokeStyle = "rgba(255,255,255,0.055)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius * ratio, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  const sheen = ctx.createLinearGradient(cx - 240 * k, cy - 260 * k, cx + 240 * k, cy + 260 * k);
+  sheen.addColorStop(0, rgba(P.accent, 0));
+  sheen.addColorStop(0.5, rgba(P.accent, 0.16));
+  sheen.addColorStop(1, rgba(P.accent, 0));
+  ctx.strokeStyle = sheen;
+  ctx.lineWidth = Math.round(24 * k);
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius * 0.94, Math.PI * 0.92, Math.PI * 1.48);
+  ctx.stroke();
+
+  const coverSize = Math.round(radius * 1.307);
+  coverShadow(ctx, cx - coverSize / 2, cy - coverSize / 2, coverSize, coverSize, coverSize / 2);
+  drawCoverRect(ctx, imgFor(assets, coverPath), cx - coverSize / 2, cy - coverSize / 2, coverSize, coverSize, coverSize / 2, fallback, P);
+
+  ctx.fillStyle = "#080a0f";
+  ctx.beginPath();
+  ctx.arc(cx, cy, Math.round(radius * 0.087), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = rgba(P.accent, 1);
+  ctx.beginPath();
+  ctx.arc(cx, cy, Math.round(radius * 0.03), 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function accentYearGradient(ctx: CanvasRenderingContext2D, P: Palette, d: AnnualDerived, cx: number, baselineY: number, size: number, align: CanvasTextAlign) {
+  setFont(ctx, size, 700, true);
+  const x0 = align === "center" ? cx - size * 1.4 : cx;
+  const g = ctx.createLinearGradient(x0, baselineY - size, x0 + size * 2.8, baselineY);
+  g.addColorStop(0, rgba(mix(P.accent, [255, 255, 255], 0.3), 1));
+  g.addColorStop(1, rgba(P.accent, 1));
+  ctx.fillStyle = g;
+  ctx.textAlign = align;
+  ctx.textBaseline = "alphabetic";
+  ctx.shadowColor = rgba(P.accent, 0.35);
+  ctx.shadowBlur = 60;
+  ctx.fillText(String(d.year), cx, baselineY);
+  ctx.shadowBlur = 0;
+}
+
+function statsPill(ctx: CanvasRenderingContext2D, textStr: string, cx: number, y: number, h: number, fontSize: number, align: "center" | "left" = "center", leftX = 0) {
+  setFont(ctx, fontSize, 400);
+  const w = ctx.measureText(textStr).width + Math.round(fontSize * 2.8);
+  const x = align === "center" ? cx - w / 2 : leftX;
+  rr(ctx, x, y, w, h, h / 2);
+  ctx.fillStyle = "rgba(255,255,255,0.055)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.1)";
+  ctx.stroke();
+  text(ctx, textStr, align === "center" ? cx : x + Math.round(fontSize * 1.4), y + h * 0.65, {
+    size: fontSize,
+    color: rgba(INK, 0.72),
+    align: align === "center" ? "center" : "left",
+  });
+}
+
+function curveBlock(ctx: CanvasRenderingContext2D, P: Palette, d: AnnualDerived, x: number, y: number, w: number, h: number, titleSize: number, monthSize: number) {
+  text(ctx, "全年的听歌曲线", x, y - 40, { size: titleSize, color: rgba(INK_3, 1) });
+  text(ctx, `共 ${fmtInt(d.totalPlays)} 次播放`, x + w, y - 40, {
+    size: Math.round(titleSize * 0.88),
+    color: rgba(INK_3, 1),
+    align: "right",
+  });
+  ctx.strokeStyle = "rgba(255,255,255,0.08)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x, y + h);
+  ctx.lineTo(x + w, y + h);
+  ctx.stroke();
+  const curve = buildWeeklyCurve(d);
+  if (!curve) return;
+  const px = drawCurveShape(ctx, P, x, y, w, h, curve);
+  const jan1 = dayNumber(`${d.year}-01-01`);
+  for (let m = 1; m <= 12; m += 2) {
+    const dayIdx = dayNumber(`${d.year}-${pad2(m)}-01`) - jan1;
+    text(ctx, `${m} 月`, px(Math.floor(dayIdx / 7)), y + h + Math.round(monthSize * 1.8), {
+      size: monthSize,
+      color: rgba(INK_3, 1),
+    });
+  }
+}
+
+function sharePill(ctx: CanvasRenderingContext2D, P: Palette, d: AnnualDerived, cx: number, y: number, fontSize: number, h: number) {
+  const shareText = `占全年听歌时长的 ${Math.max(1, Math.round(d.artistShare * 100))}%`;
+  setFont(ctx, fontSize, 500);
+  const w = ctx.measureText(shareText).width + 64;
+  rr(ctx, cx - w / 2, y, w, h, h / 2);
+  ctx.fillStyle = rgba(P.accent, 0.12);
+  ctx.fill();
+  ctx.strokeStyle = rgba(P.accent, 0.35);
+  ctx.stroke();
+  text(ctx, shareText, cx, y + h * 0.66, {
+    size: fontSize,
+    weight: 500,
+    color: rgba(P.accent, 1),
+    align: "center",
+  });
+}
+
+function hourBarsAt(
+  ctx: CanvasRenderingContext2D,
+  P: Palette,
+  d: AnnualDerived,
+  hourHist: number[],
+  x: number,
+  baseY: number,
+  w: number,
+  maxH: number,
+  gap: number,
+  labelStep: number,
+  labelSize: number,
+  t: number,
+  startT: number,
+) {
+  ctx.strokeStyle = "rgba(255,255,255,0.08)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x, baseY);
+  ctx.lineTo(x + w, baseY);
+  ctx.stroke();
+  const barW = (w - gap * 23) / 24;
+  const maxPlays = Math.max(1, ...hourHist);
+  hourHist.forEach((n, h) => {
+    const bx = x + h * (barW + gap);
+    reveal(
+      ctx,
+      t,
+      startT + h * 0.006,
+      () => {
+        const hgt = Math.max(n > 0 ? 10 : 3, (n / maxPlays) * maxH);
+        ctx.fillStyle = h === d.peakHour ? rgba(P.accent, 1) : rgba(P.accent, n > 0 ? 0.34 : 0.1);
+        rr(ctx, bx, baseY - hgt, barW, hgt, Math.min(6, barW / 2));
+        ctx.fill();
+      },
+      24,
+    );
+  });
+  if (d.peakHour >= 0) {
+    const bx = x + d.peakHour * (barW + gap) + barW / 2;
+    reveal(ctx, t, startT + 0.2, () => {
+      text(ctx, `${fmtInt(d.peakPlays)} 次`, bx, baseY - Math.max(10, (d.peakPlays / maxPlays) * maxH) - 16, {
+        size: Math.round(labelSize * 1.15),
+        weight: 600,
+        color: rgba(P.accent, 1),
+        align: "center",
+      });
+    });
+  }
+  for (let h = 0; h < 24; h += labelStep) {
+    text(ctx, String(h), x + h * (barW + gap) + barW / 2, baseY + labelSize + 14, {
+      size: labelSize,
+      color: rgba(INK_3, 1),
+      align: "center",
+    });
+  }
+}
+
+function decadeBarsAt(
+  ctx: CanvasRenderingContext2D,
+  P: Palette,
+  d: AnnualDerived,
+  x: number,
+  startY: number,
+  w: number,
+  rowH: number,
+  labelSize: number,
+  barH: number,
+  t: number,
+  startT: number,
+) {
+  const labelW = Math.round(labelSize * 6.2);
+  const pctW = Math.round(labelSize * 4.4);
+  const barX = x + labelW;
+  const barW = w - labelW - pctW;
+  d.decades.forEach((item, i) => {
+    const rowY = startY + i * rowH;
+    const ty = rowY + rowH / 2 + labelSize * 0.35;
+    const isFav = item.decade === d.favoriteDecade;
+    reveal(
+      ctx,
+      t,
+      startT + i * 0.035,
+      () => {
+        text(ctx, item.label, x, ty, {
+          size: labelSize,
+          weight: isFav ? 600 : 400,
+          color: isFav ? rgba(P.accent, 1) : rgba(INK_2, 1),
+          maxWidth: labelW - 10,
+        });
+        const barY = ty - labelSize * 0.36 - barH / 2;
+        rr(ctx, barX, barY, barW, barH, barH / 2);
+        ctx.fillStyle = "rgba(255,255,255,0.05)";
+        ctx.fill();
+        const bw = Math.max(barH, barW * item.ratio);
+        ctx.fillStyle =
+          item.decade === 0
+            ? rgba(INK_3, 0.5)
+            : isFav
+              ? rgba(P.accent, 1)
+              : rgba(P.accent, 0.3);
+        rr(ctx, barX, barY, bw, barH, barH / 2);
+        ctx.fill();
+        const pct = item.share * 100;
+        text(ctx, pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`, x + w, ty, {
+          size: Math.round(labelSize * 0.92),
+          color: isFav ? rgba(P.accent, 1) : rgba(INK_3, 1),
+          align: "right",
+          display: true,
+        });
+      },
+      20,
+    );
+  });
+}
+
+/** 首尾曲横式大卡（封面左、文字右），供 1:1 使用。 */
+function eventCardRow(ctx: CanvasRenderingContext2D, P: Palette, assets: AnnualAssets, ev: ListenEvent, label: string, x: number, y: number, w: number, h: number, t: number, start: number) {
+  reveal(
+    ctx,
+    t,
+    start,
+    () => {
+      rr(ctx, x, y, w, h, 24);
+      ctx.fillStyle = "rgba(255,255,255,0.04)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.08)";
+      ctx.stroke();
+      text(ctx, label, x + 44, y + 60, { size: 25, weight: 600, color: rgba(P.accent, 1) });
+      const coverSize = 196;
+      drawCoverRect(ctx, imgFor(assets, ev.path), x + 44, y + 88, coverSize, coverSize, 18, ev.title, P);
+      const tx = x + 276;
+      const mw = w - 276 - 48;
+      text(ctx, ev.title || "未知曲目", tx, y + 176, { size: 40, weight: 600, color: rgba(INK, 1), maxWidth: mw });
+      text(ctx, ev.artist || "未知歌手", tx, y + 224, { size: 27, color: rgba(INK_2, 1), maxWidth: mw });
+      text(ctx, fmtMonthDayTime(ev.started_at), tx, y + 292, { size: 24, color: rgba(INK_3, 1), maxWidth: mw });
+    },
+    26,
+  );
+}
+
+/** 首尾曲居中大卡（封面居中在上、文字居中在下），供 16:9 使用。 */
+function eventCardStack(ctx: CanvasRenderingContext2D, P: Palette, assets: AnnualAssets, ev: ListenEvent, label: string, cx: number, y: number, w: number, h: number, t: number, start: number) {
+  reveal(
+    ctx,
+    t,
+    start,
+    () => {
+      const x = cx - w / 2;
+      rr(ctx, x, y, w, h, 24);
+      ctx.fillStyle = "rgba(255,255,255,0.04)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.08)";
+      ctx.stroke();
+      text(ctx, label, cx, y + 64, { size: 26, weight: 600, color: rgba(P.accent, 1), align: "center" });
+      drawCoverRect(ctx, imgFor(assets, ev.path), cx - 120, y + 96, 240, 240, 20, ev.title, P);
+      text(ctx, ev.title || "未知曲目", cx, y + 404, { size: 38, weight: 600, color: rgba(INK, 1), align: "center", maxWidth: w - 80 });
+      text(ctx, ev.artist || "未知歌手", cx, y + 450, { size: 27, color: rgba(INK_2, 1), align: "center", maxWidth: w - 120 });
+      text(ctx, fmtMonthDayTime(ev.started_at), cx, y + 500, { size: 24, color: rgba(INK_3, 1), align: "center" });
+    },
+    26,
+  );
+}
+
+function calendarMonthMatrix(ctx: CanvasRenderingContext2D, P: Palette, d: AnnualDerived, gridX: number, gridY: number, cell: number, step: number) {
+  const maxPlays = Math.max(1, ...Array.from(d.dailyByDate.values()).map((v) => v.plays));
+  const today = new Date();
+  const todayKey = fmtDateFull(today);
+  const isCurrentYear = today.getFullYear() === d.year;
+
+  for (const day of [1, 5, 10, 15, 20, 25, 30]) {
+    text(ctx, String(day), gridX + (day - 1) * step + cell / 2, gridY - 12, {
+      size: Math.round(cell * 0.72),
+      color: rgba(INK, 0.28),
+      align: "center",
+    });
+  }
+  for (let m = 1; m <= 12; m++) {
+    const rowY = gridY + (m - 1) * step;
+    text(ctx, `${m} 月`, gridX - 18, rowY + cell / 2, {
+      size: Math.round(cell * 0.82),
+      color: rgba(INK_3, 1),
+      align: "right",
+      baseline: "middle",
+    });
+    const daysInMonth = new Date(d.year, m, 0).getDate();
+    for (let day = 1; day <= daysInMonth; day++) {
+      const key = `${d.year}-${pad2(m)}-${pad2(day)}`;
+      const rec = d.dailyByDate.get(key);
+      let fill: string;
+      if (rec) {
+        fill = rgba(P.accent, 0.22 + 0.78 * Math.pow(rec.plays / maxPlays, 0.55));
+      } else if (isCurrentYear && key > todayKey) {
+        fill = "rgba(255,255,255,0.025)";
+      } else {
+        fill = "rgba(255,255,255,0.05)";
+      }
+      ctx.fillStyle = fill;
+      rr(ctx, gridX + (day - 1) * step, rowY, cell, cell, Math.min(5, cell * 0.24));
+      ctx.fill();
+    }
+  }
+}
+
+function heatLegendAt(ctx: CanvasRenderingContext2D, P: Palette, x: number, baselineY: number, boxSize = 16, fontSize = 18) {
+  text(ctx, "少", x, baselineY, { size: fontSize, color: rgba(INK_3, 1) });
+  const step = boxSize + 10;
+  for (let i = 0; i < 4; i++) {
+    ctx.fillStyle = rgba(P.accent, [0.18, 0.4, 0.66, 0.95][i]);
+    rr(ctx, x + boxSize * 2.2 + i * step, baselineY - boxSize, boxSize, boxSize, 4);
+    ctx.fill();
+  }
+  text(ctx, "多", x + boxSize * 2.2 + 4 * step + 6, baselineY, { size: fontSize, color: rgba(INK_3, 1) });
+}
+
+// ── 16:9（1920×1080）报告页 ────────────────────────────────────────
+
+const WM = 96;
+const WR = 1824;
+const WW = WR - WM;
+
+function drawCoverPageWide(s: Scene) {
+  const { ctx, P, d, assets, t } = s;
+  glow(ctx, 1370, 540, 640, P.accent, 0.3);
+
+  reveal(ctx, t, 0.02, () => {
+    vinylDisc(ctx, P, assets, d.topTrack?.path, d.topTrack?.title || "A", 1370, 540, 350);
+  }, 0, 0.42);
+
+  reveal(ctx, t, 0.05, () => {
+    text(ctx, "AXMUSIC 呈献", 160, 236, { size: 24, weight: 600, color: rgba(INK, 0.5) });
+  });
+  reveal(ctx, t, 0.16, () => {
+    accentYearGradient(ctx, P, d, 160, 486, 200, "left");
+  });
+  reveal(ctx, t, 0.24, () => {
+    text(ctx, "年度听歌报告", 160, 600, { size: 64, weight: 600, display: true, color: rgba(INK, 1) });
+  });
+  reveal(ctx, t, 0.3, () => {
+    text(ctx, "这一年的旋律，都在这里。", 160, 672, { size: 30, color: rgba(INK_2, 1) });
+  });
+  reveal(ctx, t, 0.36, () => {
+    statsPill(ctx, `共 ${d.totalText} · ${fmtInt(d.totalPlays)} 次播放`, 0, 732, 68, 27, "left", 160);
+  });
+}
+
+function drawOverviewPageWide(s: Scene) {
+  const { ctx, P, d, t } = s;
+  kickerAt(ctx, P, "全年回顾", WM, 132, t, 0.02);
+  headlineAt(ctx, "这一年，音乐陪你走过", WM, 224, 1100, t, 0.06, 56);
+
+  reveal(ctx, t, 0.12, () => {
+    const big = d.underHour ? String(d.minutesInt) : String(d.hoursInt);
+    setFont(ctx, d.underHour ? 174 : 188, 700, true);
+    ctx.fillStyle = rgba(INK, 1);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(big, WM, 456);
+    const w = ctx.measureText(big).width;
+    text(ctx, d.underHour ? "分钟" : "小时", WM + w + 20, 444, { size: 38, weight: 500, display: true, color: rgba(INK_2, 1) });
+    text(ctx, d.underHour ? `共 ${fmtInt(d.totalPlays)} 次按下播放` : d.minutesInt > 0 ? `又 ${d.minutesInt} 分钟` : "整点整分", WM, 514, {
+      size: 28,
+      color: rgba(INK_3, 1),
+    });
+  }, 40);
+
+  const tiles = [
+    { value: fmtInt(d.totalPlays), label: "播放次数" },
+    { value: fmtInt(d.uniqueTracks), label: "不同歌曲" },
+    { value: fmtInt(d.uniqueArtists), label: "不同歌手" },
+    { value: fmtInt(d.uniqueAlbums), label: "不同专辑" },
+  ];
+  const tw = 380;
+  const th = 122;
+  tiles.forEach((tile, i) => {
+    const x = WM + (i % 2) * (tw + 20);
+    const y = 576 + Math.floor(i / 2) * (th + 18);
+    reveal(ctx, t, 0.18 + i * 0.03, () => {
+      rr(ctx, x, y, tw, th, 20);
+      ctx.fillStyle = "rgba(255,255,255,0.045)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.08)";
+      ctx.stroke();
+      text(ctx, tile.value, x + 30, y + 62, { size: 44, weight: 600, display: true, color: rgba(INK, 1), maxWidth: tw - 60 });
+      text(ctx, tile.label, x + 30, y + 102, { size: 21, color: rgba(INK_3, 1) });
+    }, 22);
+  });
+
+  if (d.newTracks > 0) {
+    reveal(ctx, t, 0.34, () => {
+      text(ctx, `其中 ${fmtInt(d.newTracks)} 首，是今年第一次听。`, WM, 898, { size: 25, color: rgba(P.accent, 1) });
+    });
+  }
+
+  reveal(ctx, t, 0.38, () => curveBlock(ctx, P, d, 960, 426, WR - 960, 360, 26, 20), 22);
+}
+
+function drawTopSongPageWide(s: Scene) {
+  const { ctx, P, d, assets, t } = s;
+  const track = d.topTrack;
+  if (!track) return;
+
+  reveal(ctx, t, 0.12, () => {
+    coverShadow(ctx, 150, 192, 600, 600, 32);
+    drawCoverRect(ctx, imgFor(assets, track.path), 150, 192, 600, 600, 32, track.title, P);
+  }, 30, 0.42);
+
+  kickerAt(ctx, P, "年度单曲", 840, 182, t, 0.04);
+  headlineAt(ctx, "单曲循环的，是这一首", 840, 268, 940, t, 0.08, 52);
+
+  reveal(ctx, t, 0.2, () => {
+    text(ctx, track.title || "未知曲目", 840, 446, { size: 64, weight: 600, display: true, color: rgba(INK, 1), maxWidth: 940 });
+    text(ctx, track.artist || "未知歌手", 840, 506, { size: 34, color: rgba(INK_2, 1), maxWidth: 940 });
+    ctx.fillStyle = rgba(P.accent, 1);
+    rr(ctx, 840, 546, 64, 4, 2);
+    ctx.fill();
+  });
+
+  const stats = [
+    { v: `${fmtInt(track.plays)} 次`, l: "播放" },
+    { v: formatListenDuration(track.total_ms), l: "累计时长" },
+    {
+      v: d.loopCount != null ? `${fmtInt(d.loopCount)} 遍` : `${Math.round(d.totalMs > 0 ? (track.total_ms / d.totalMs) * 100 : 0)}%`,
+      l: d.loopCount != null ? "单曲循环" : "占全年",
+    },
+  ];
+  stats.forEach((stat, i) => {
+    const x = [840, 1160, 1480][i];
+    reveal(ctx, t, 0.28 + i * 0.04, () => {
+      text(ctx, stat.v, x, 660, { size: 44, weight: 600, display: true, color: rgba(INK, 1), maxWidth: 290 });
+      text(ctx, stat.l, x, 706, { size: 24, color: rgba(INK_3, 1) });
+    }, 18);
+  });
+
+  reveal(ctx, t, 0.42, () => {
+    text(ctx, "有些歌，前奏一响，就是这一年。", 840, 868, { size: 30, color: rgba(INK_2, 1) });
+  });
+}
+
+function drawTopSongsPageWide(s: Scene) {
+  const { ctx, P, d, data, assets, t } = s;
+  kickerAt(ctx, P, "年度歌单", WM, 124, t, 0.02);
+  headlineAt(ctx, "听得最多的歌", WM, 208, 900, t, 0.06, 56);
+  reveal(ctx, t, 0.1, () => {
+    text(ctx, `共 ${fmtInt(d.uniqueTracks)} 首歌陪你走过这一年。`, WR, 204, { size: 24, color: rgba(INK_3, 1), align: "right" });
+  });
+
+  data.top_tracks.slice(0, 5).forEach((track, i) => {
+    const rowY = 258 + i * 134;
+    reveal(ctx, t, 0.1 + i * 0.05, () => {
+      text(ctx, pad2(i + 1), WM, rowY + 76, {
+        size: 44,
+        weight: 700,
+        display: true,
+        color: i === 0 ? rgba(P.accent, 1) : rgba(INK, 0.24),
+      });
+      drawCoverRect(ctx, imgFor(assets, track.path), WM + 74, rowY + 8, 104, 104, 14, track.title, P);
+      text(ctx, track.title || "未知曲目", WM + 206, rowY + 56, { size: 38, weight: 600, color: rgba(INK, 1), maxWidth: 1100 });
+      text(ctx, track.artist || "未知歌手", WM + 206, rowY + 96, { size: 25, color: rgba(INK_3, 1), maxWidth: 1100 });
+      text(ctx, `${fmtInt(track.plays)} 次`, WR, rowY + 56, { size: 28, weight: 600, display: true, color: rgba(INK, 0.88), align: "right" });
+      text(ctx, formatListenDuration(track.total_ms), WR, rowY + 96, { size: 23, color: rgba(INK_3, 1), align: "right" });
+      if (i < 4) {
+        ctx.strokeStyle = "rgba(255,255,255,0.07)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(WM + 206, rowY + 126);
+        ctx.lineTo(WR, rowY + 126);
+        ctx.stroke();
+      }
+    }, 24);
+  });
+}
+
+function drawTopArtistPageWide(s: Scene) {
+  const { ctx, P, d, data, assets, t } = s;
+  const artist = d.topArtist;
+  if (!artist) return;
+  const name = artist.artist || "未知歌手";
+  kickerAt(ctx, P, "年度歌手", WM, 124, t, 0.02);
+  headlineAt(ctx, "TA 的声音，陪了你最久", WM, 206, 1200, t, 0.06, 56);
+
+  reveal(ctx, t, 0.12, () => {
+    glow(ctx, 460, 466, 340, P.accent, 0.24);
+    ctx.beginPath();
+    ctx.arc(460, 466, 168, 0, Math.PI * 2);
+    ctx.strokeStyle = rgba(P.accent, 0.55);
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    coverShadow(ctx, 460 - 154, 466 - 154, 308, 308, 154);
+    drawCoverCircle(ctx, imgFor(assets, artist.path), 460, 466, 154, name, P);
+  }, 26, 0.42);
+
+  reveal(ctx, t, 0.2, () => {
+    text(ctx, name, 460, 726, { size: 58, weight: 700, display: true, color: rgba(INK, 1), align: "center", maxWidth: 720 });
+    text(ctx, `${fmtInt(artist.plays)} 次播放 · ${formatListenDuration(artist.total_ms)}`, 460, 782, {
+      size: 26,
+      color: rgba(INK_2, 1),
+      align: "center",
+      maxWidth: 740,
+    });
+  });
+
+  reveal(ctx, t, 0.27, () => sharePill(ctx, P, d, 460, 812, 24, 52));
+
+  const others = data.top_artists.slice(1, 5);
+  const rx = 1010;
+  const rw = WR - rx;
+  if (others.length > 0) {
+    reveal(ctx, t, 0.3, () => text(ctx, "常听歌手", rx, 306, { size: 26, color: rgba(INK_3, 1) }));
+    others.forEach((it, i) => {
+      const rowY = 336 + i * 124;
+      reveal(ctx, t, 0.32 + i * 0.04, () => {
+        text(ctx, pad2(i + 2), rx, rowY + 54, { size: 30, weight: 600, display: true, color: rgba(INK, 0.3) });
+        text(ctx, it.artist || "未知歌手", rx + 74, rowY + 56, { size: 38, weight: 500, color: rgba(INK, 0.92), maxWidth: rw - 74 - 210 });
+        text(ctx, formatListenDuration(it.total_ms), WR, rowY + 54, { size: 28, color: rgba(INK_3, 1), align: "right" });
+        ctx.strokeStyle = "rgba(255,255,255,0.06)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(rx + 74, rowY + 92);
+        ctx.lineTo(WR, rowY + 92);
+        ctx.stroke();
+      }, 18);
+    });
+    reveal(ctx, t, 0.52, () => {
+      text(ctx, "同一个声音，陪你走过四季。", rx, 868, { size: 26, color: rgba(INK_2, 1) });
+    });
+  } else {
+    reveal(ctx, t, 0.36, () => {
+      text(ctx, "今年，TA 是你最常按下播放的名字。", rx + rw / 2, 520, { size: 28, color: rgba(INK_2, 1), align: "center", maxWidth: rw });
+      text(ctx, "同一个声音，陪你走过四季。", rx + rw / 2, 584, { size: 26, color: rgba(INK_3, 1), align: "center", maxWidth: rw });
+    });
+  }
+}
+
+function drawAlbumPageWide(s: Scene) {
+  const { ctx, P, d, data, assets, t } = s;
+  const album = d.topAlbum;
+  if (!album) return;
+
+  reveal(ctx, t, 0.12, () => {
+    coverShadow(ctx, 96, 250, 520, 520, 28);
+    drawCoverRect(ctx, imgFor(assets, album.path), 96, 250, 520, 520, 28, album.album, P);
+  }, 30, 0.42);
+
+  kickerAt(ctx, P, "年度专辑", 668, 250, t, 0.04);
+  headlineAt(ctx, "整张专辑，反复回响", 668, 326, 556, t, 0.08, 44);
+
+  reveal(ctx, t, 0.2, () => {
+    text(ctx, album.album, 668, 446, { size: 48, weight: 600, display: true, color: rgba(INK, 1), maxWidth: 556 });
+    text(ctx, album.artist || "未知歌手", 668, 502, { size: 28, color: rgba(INK_2, 1), maxWidth: 556 });
+    text(ctx, `播放 ${fmtInt(album.plays)} 次 · ${formatListenDuration(album.total_ms)}`, 668, 562, {
+      size: 26,
+      color: rgba(INK_3, 1),
+      maxWidth: 556,
+    });
+  });
+
+  reveal(ctx, t, 0.42, () => {
+    text(ctx, "有些专辑，属于某个完整的夜晚。", 668, 740, { size: 26, color: rgba(INK_2, 1), maxWidth: 556 });
+  });
+
+  const others = data.top_albums.slice(1, 3);
+  const rx = 1284;
+  const rw = WR - rx;
+  if (others.length > 0) {
+    reveal(ctx, t, 0.28, () => text(ctx, "另外常听的专辑", rx, 296, { size: 24, color: rgba(INK_3, 1) }));
+    others.forEach((it, i) => {
+      const rowY = 336 + i * 200;
+      reveal(ctx, t, 0.32 + i * 0.05, () => {
+        drawCoverRect(ctx, imgFor(assets, it.path), rx, rowY, 136, 136, 16, it.album, P);
+        const tx = rx + 164;
+        const mw = WR - tx;
+        text(ctx, it.album, tx, rowY + 44, { size: 30, weight: 600, color: rgba(INK, 1), maxWidth: mw });
+        text(ctx, it.artist || "未知歌手", tx, rowY + 86, { size: 23, color: rgba(INK_3, 1), maxWidth: mw });
+        text(ctx, `${fmtInt(it.plays)} 次`, tx, rowY + 124, { size: 24, weight: 600, color: rgba(INK, 0.75), maxWidth: mw });
+      }, 18);
+    });
+  } else {
+    reveal(ctx, t, 0.32, () => {
+      text(ctx, "一张专辑，从头听到尾。", rx + rw / 2, 470, { size: 26, color: rgba(INK_2, 1), align: "center", maxWidth: rw });
+    });
+  }
+}
+
+function drawClockPageWide(s: Scene) {
+  const { ctx, P, d, data, t } = s;
+  kickerAt(ctx, P, "音乐生物钟", WM, 124, t, 0.02);
+  headlineAt(ctx, "你最常在几点按下播放？", WM, 206, 1150, t, 0.06, 56);
+
+  reveal(ctx, t, 0.12, () => {
+    const peakText = d.peakHour >= 0 ? `${pad2(d.peakHour)}:00` : "--:--";
+    setFont(ctx, 112, 700, true);
+    ctx.textAlign = "right";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = rgba(P.accent, 1);
+    ctx.shadowColor = rgba(P.accent, 0.4);
+    ctx.shadowBlur = 50;
+    ctx.fillText(peakText, WR, 210);
+    ctx.shadowBlur = 0;
+    text(ctx, "今年最活跃的时段", WR, 248, { size: 21, color: rgba(INK_3, 1), align: "right" });
+  });
+
+  hourBarsAt(ctx, P, d, data.hour_hist, WM, 700, WW, 300, 11, 1, 19, t, 0.16);
+
+  reveal(ctx, t, 0.36, () => {
+    text(ctx, `深夜 0–5 点，你听了 ${fmtInt(d.lateNightPlays)} 首`, WM, 812, { size: 29, color: rgba(INK_2, 1) });
+    text(ctx, `占全年播放的 ${Math.round(d.lateNightShare * 100)}%`, WM, 856, { size: 24, color: rgba(INK_3, 1) });
+    text(ctx, peakCopy(d.peakHour), WR, 830, { size: 30, color: rgba(INK_2, 1), align: "right", maxWidth: 1000 });
+  }, 20);
+}
+
+function drawCalendarPageWide(s: Scene) {
+  const { ctx, P, d, t } = s;
+  kickerAt(ctx, P, "音乐日历", WM, 120, t, 0.02);
+  headlineAt(ctx, "有音乐的日子，都发着光", WM, 196, 1100, t, 0.06, 54);
+
+  const stats = [
+    { v: `${fmtInt(d.daysListened)} 天`, l: "有音乐的日子" },
+    { v: `${fmtInt(d.longestStreak)} 天`, l: "最长连续" },
+    {
+      v: d.bestDay ? `${Number(d.bestDay.date.slice(5, 7))} 月 ${Number(d.bestDay.date.slice(8, 10))} 日` : "—",
+      l: "最投入的一天",
+    },
+  ];
+  stats.forEach((stat, i) => {
+    const x = WM + i * 300;
+    reveal(ctx, t, 0.1 + i * 0.03, () => {
+      text(ctx, stat.v, x, 268, { size: 40, weight: 600, display: true, color: i === 0 ? rgba(P.accent, 1) : rgba(INK, 1), maxWidth: 280 });
+      text(ctx, stat.l, x, 304, { size: 21, color: rgba(INK_3, 1) });
+    }, 18);
+  });
+
+  reveal(ctx, t, 0.2, () => calendarMonthMatrix(ctx, P, d, WM + 64, 348, 22, 28), 24, 0.42);
+  reveal(ctx, t, 0.36, () => heatLegendAt(ctx, P, WM, 712, 16, 18));
+
+  reveal(ctx, t, 0.42, () => {
+    const bestText = d.bestDay ? `最投入的一天，听了 ${formatListenDuration(d.bestDay.total_ms)}。` : "每一天的旋律，都值得被记住。";
+    text(ctx, bestText, WM, 812, { size: 26, color: rgba(INK_2, 1), maxWidth: 920 });
+    text(ctx, `${fmtInt(d.daysListened)} 天里，你打开过 AxMusic。`, WM, 856, { size: 23, color: rgba(INK_3, 1) });
+    text(ctx, "音乐把平常的日子，串成了一条线。", WM, 908, { size: 25, color: rgba(INK_2, 1) });
+  }, 22);
+
+  const monthPlays = new Array<number>(12).fill(0);
+  for (const rec of d.dailyByDate.values()) {
+    const m = Number(rec.date.slice(5, 7)) - 1;
+    if (m >= 0 && m < 12) monthPlays[m] += rec.plays;
+  }
+  const maxMonthPlays = Math.max(1, ...monthPlays);
+  const peakMonth = monthPlays.indexOf(maxMonthPlays);
+
+  reveal(ctx, t, 0.44, () => {
+    const x = 1120;
+    const w = WR - x;
+    text(ctx, "每月听歌", x, 268, { size: 26, weight: 600, color: rgba(INK, 1) });
+    text(ctx, `最活跃：${peakMonth + 1} 月 · ${fmtInt(maxMonthPlays)} 次`, WR, 268, { size: 22, color: rgba(P.accent, 1), align: "right", maxWidth: w - 140 });
+
+    const baseY = 678;
+    const maxH = 330;
+    const gap = 14;
+    const barW = (w - gap * 11) / 12;
+    for (let m = 0; m < 12; m++) {
+      const bx = x + m * (barW + gap);
+      const hgt = Math.max(monthPlays[m] > 0 ? 6 : 3, (monthPlays[m] / maxMonthPlays) * maxH);
+      ctx.fillStyle =
+        monthPlays[m] === 0 ? "rgba(255,255,255,0.06)" : m === peakMonth ? rgba(P.accent, 1) : rgba(P.accent, 0.3);
+      rr(ctx, bx, baseY - hgt, barW, hgt, Math.min(8, barW / 2));
+      ctx.fill();
+      text(ctx, `${m + 1} 月`, bx + barW / 2, baseY + 34, {
+        size: 18,
+        color: m === peakMonth ? rgba(P.accent, 1) : rgba(INK_3, 1),
+        align: "center",
+      });
+    }
+  }, 22, 0.42);
+}
+
+function drawDecadePageWide(s: Scene) {
+  const { ctx, P, d, t } = s;
+  kickerAt(ctx, P, "年代偏好", WM, 124, t, 0.02);
+  headlineAt(ctx, "你的耳朵，最常回到哪个年代？", WM, 206, 1400, t, 0.06, 54);
+  if (d.favoriteDecade == null) return;
+
+  reveal(ctx, t, 0.12, () => {
+    setFont(ctx, 104, 700, true);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = rgba(P.accent, 1);
+    ctx.shadowColor = rgba(P.accent, 0.4);
+    ctx.shadowBlur = 46;
+    ctx.fillText(`${d.favoriteDecade} 年代`, 410, 500);
+    ctx.shadowBlur = 0;
+    text(ctx, "按曲目发行年份统计", 410, 562, { size: 25, color: rgba(INK_3, 1), align: "center" });
+  });
+
+  reveal(ctx, t, 0.4, () => {
+    text(ctx, decadeCopy(d.favoriteDecade), 410, 700, { size: 26, color: rgba(INK_2, 1), align: "center", maxWidth: 620 });
+  });
+
+  const rowH = Math.min(84, 580 / Math.max(1, d.decades.length));
+  decadeBarsAt(ctx, P, d, 900, 290, WR - 900, rowH, 26, 24, t, 0.2);
+}
+
+function drawFirstLastPageWide(s: Scene) {
+  const { ctx, P, d, assets, t } = s;
+  kickerAt(ctx, P, "首尾曲", WM, 124, t, 0.02);
+  headlineAt(ctx, "这一年的起点与终点", WM, 206, 1200, t, 0.06, 56);
+  const first = d.firstEvent;
+  const last = d.lastEvent;
+  if (!first || !last) return;
+
+  const same = first.id === last.id && first.started_at === last.started_at;
+  if (same) {
+    eventCardStack(ctx, P, assets, first, "第一首 · 也是最后一首", WM + WW / 2, 256, 780, 552, t, 0.12);
+    reveal(ctx, t, 0.4, () => {
+      text(ctx, "这一年，你把这首歌听进了心里。", WM + WW / 2, 896, { size: 28, color: rgba(INK_2, 1), align: "center", maxWidth: WW });
+    });
+    return;
+  }
+
+  const leftCx = WM + 390;
+  const rightCx = WR - 390;
+  eventCardStack(ctx, P, assets, first, "第一首", leftCx, 256, 780, 552, t, 0.1);
+
+  reveal(ctx, t, 0.22, () => {
+    ctx.strokeStyle = rgba(P.accent, 0.5);
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 7]);
+    ctx.beginPath();
+    ctx.moveTo(894, 532);
+    ctx.lineTo(1012, 532);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = rgba(P.accent, 0.85);
+    ctx.beginPath();
+    ctx.moveTo(1018, 523);
+    ctx.lineTo(1034, 532);
+    ctx.lineTo(1018, 541);
+    ctx.closePath();
+    ctx.fill();
+  }, 10);
+
+  eventCardStack(ctx, P, assets, last, "最后一首", rightCx, 256, 780, 552, t, 0.26);
+
+  reveal(ctx, t, 0.5, () => {
+    text(ctx, `从《${first.title || "未知曲目"}》开始，到《${last.title || "未知曲目"}》结束，又是一年。`, WM + WW / 2, 886, {
+      size: 28,
+      color: rgba(INK_2, 1),
+      align: "center",
+      maxWidth: WW,
+    });
+    text(ctx, `${fmtMonthDay(first.started_at)} — ${fmtMonthDay(last.started_at)}`, WM + WW / 2, 932, {
+      size: 23,
+      color: rgba(INK_3, 1),
+      align: "center",
+      maxWidth: WW,
+    });
+  });
+}
+
+function drawEndingPageWide(s: Scene) {
+  const { ctx, P, d, t } = s;
+  glow(ctx, 960, 340, 560, P.accent, 0.18);
+
+  reveal(ctx, t, 0.04, () => {
+    setFont(ctx, 300, 700, true);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.strokeStyle = "rgba(255,255,255,0.07)";
+    ctx.lineWidth = 2;
+    ctx.strokeText(String(d.year), 960, 340);
+  }, 20, 0.5);
+
+  reveal(ctx, t, 0.14, () => {
+    text(ctx, "音乐继续，故事未完", 960, 520, { size: 64, weight: 600, display: true, color: rgba(INK, 1), align: "center", maxWidth: WW });
+  });
+
+  reveal(ctx, t, 0.22, () => {
+    text(ctx, `${d.totalText} · ${fmtInt(d.totalPlays)} 次播放 · ${fmtInt(d.uniqueTracks)} 首歌`, 960, 592, {
+      size: 28,
+      color: rgba(INK_2, 1),
+      align: "center",
+      maxWidth: 1500,
+    });
+    if (d.topArtist) {
+      text(ctx, `年度歌手 · ${d.topArtist.artist || "未知歌手"}`, 960, 646, { size: 27, color: rgba(P.accent, 1), align: "center", maxWidth: 1500 });
+    }
+  });
+
+  reveal(ctx, t, 0.3, () => {
+    drawBrandBadge(ctx, P, 960, 706, 76);
+    text(ctx, "AxMusic", 960, 834, { size: 26, weight: 600, display: true, color: rgba(INK, 0.55), align: "center" });
+    text(ctx, `生成于 ${fmtDateFull(new Date())}`, 960, 876, { size: 21, color: rgba(INK, 0.28), align: "center" });
+  }, 20);
+}
+
+function drawBrandBadge(ctx: CanvasRenderingContext2D, P: Palette, cx: number, y: number, size: number) {
+  const x = cx - size / 2;
+  const g = ctx.createLinearGradient(x, y, x + size, y + size);
+  g.addColorStop(0, rgba(mix(P.accent, [255, 255, 255], 0.25), 1));
+  g.addColorStop(1, rgba(P.accent, 1));
+  rr(ctx, x, y, size, size, Math.round(size * 0.28));
+  ctx.fillStyle = g;
+  ctx.fill();
+  text(ctx, "A", cx, y + size / 2 + 2, {
+    size: Math.round(size * 0.6),
+    weight: 700,
+    display: true,
+    color: "#0a1310",
+    align: "center",
+    baseline: "middle",
+  });
+}
+
+// ── 1:1（1440×1440）报告页 ─────────────────────────────────────────
+
+const SQ_M = 80;
+const SQ_R = 1360;
+const SQ_W = SQ_R - SQ_M; // 1280
+
+function drawCoverPageSquare(s: Scene) {
+  const { ctx, P, d, assets, t } = s;
+  glow(ctx, 720, 512, 560, P.accent, 0.3);
+
+  reveal(ctx, t, 0.05, () => {
+    text(ctx, "AXMUSIC 呈献", 720, 142, { size: 24, weight: 600, color: rgba(INK, 0.5), align: "center" });
+  });
+
+  reveal(ctx, t, 0.02, () => {
+    vinylDisc(ctx, P, assets, d.topTrack?.path, d.topTrack?.title || "A", 720, 512, 284);
+  }, 0, 0.42);
+
+  reveal(ctx, t, 0.16, () => {
+    accentYearGradient(ctx, P, d, 720, 1030, 184, "center");
+  });
+  reveal(ctx, t, 0.24, () => {
+    text(ctx, "年度听歌报告", 720, 1120, { size: 56, weight: 600, display: true, color: rgba(INK, 1), align: "center" });
+  });
+  reveal(ctx, t, 0.3, () => {
+    text(ctx, "这一年的旋律，都在这里。", 720, 1182, { size: 28, color: rgba(INK_2, 1), align: "center" });
+  });
+  reveal(ctx, t, 0.36, () => {
+    statsPill(ctx, `共 ${d.totalText} · ${fmtInt(d.totalPlays)} 次播放`, 720, 1228, 64, 26);
+  });
+}
+
+function drawOverviewPageSquare(s: Scene) {
+  const { ctx, P, d, t } = s;
+  kickerAt(ctx, P, "全年回顾", SQ_M, 140, t, 0.02);
+  headlineAt(ctx, "这一年，音乐陪你走过", SQ_M, 236, SQ_W, t, 0.06, 58);
+
+  reveal(ctx, t, 0.12, () => {
+    const big = d.underHour ? String(d.minutesInt) : String(d.hoursInt);
+    setFont(ctx, d.underHour ? 176 : 190, 700, true);
+    ctx.fillStyle = rgba(INK, 1);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(big, SQ_M, 456);
+    const w = ctx.measureText(big).width;
+    text(ctx, d.underHour ? "分钟" : "小时", SQ_M + w + 20, 444, { size: 40, weight: 500, display: true, color: rgba(INK_2, 1) });
+    text(ctx, d.underHour ? `共 ${fmtInt(d.totalPlays)} 次按下播放` : d.minutesInt > 0 ? `又 ${d.minutesInt} 分钟` : "整点整分", SQ_M, 510, {
+      size: 28,
+      color: rgba(INK_3, 1),
+    });
+  }, 40);
+
+  const tiles = [
+    { value: fmtInt(d.totalPlays), label: "播放次数" },
+    { value: fmtInt(d.uniqueTracks), label: "不同歌曲" },
+    { value: fmtInt(d.uniqueArtists), label: "不同歌手" },
+    { value: fmtInt(d.uniqueAlbums), label: "不同专辑" },
+  ];
+  const tw = (SQ_W - 60) / 4;
+  const th = 156;
+  tiles.forEach((tile, i) => {
+    const x = SQ_M + i * (tw + 20);
+    reveal(ctx, t, 0.18 + i * 0.03, () => {
+      rr(ctx, x, 560, tw, th, 20);
+      ctx.fillStyle = "rgba(255,255,255,0.045)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.08)";
+      ctx.stroke();
+      text(ctx, tile.value, x + 26, 560 + 74, { size: 42, weight: 600, display: true, color: rgba(INK, 1), maxWidth: tw - 52 });
+      text(ctx, tile.label, x + 26, 560 + 120, { size: 22, color: rgba(INK_3, 1) });
+    }, 22);
+  });
+
+  if (d.newTracks > 0) {
+    reveal(ctx, t, 0.34, () => {
+      text(ctx, `其中 ${fmtInt(d.newTracks)} 首，是今年第一次听。`, SQ_M, 778, { size: 26, color: rgba(P.accent, 1) });
+    });
+  }
+
+  reveal(ctx, t, 0.38, () => curveBlock(ctx, P, d, SQ_M, 900, SQ_W, 300, 24, 20), 22);
+}
+
+function drawTopSongPageSquare(s: Scene) {
+  const { ctx, P, d, assets, t } = s;
+  const track = d.topTrack;
+  if (!track) return;
+
+  centerKicker(ctx, P, "年度单曲", 720, 128, t, 0.02);
+  headlineAt(ctx, "单曲循环的，是这一首", 720, 254, SQ_W, t, 0.06, 54, "center");
+
+  reveal(ctx, t, 0.12, () => {
+    coverShadow(ctx, 450, 308, 540, 540, 30);
+    drawCoverRect(ctx, imgFor(assets, track.path), 450, 308, 540, 540, 30, track.title, P);
+  }, 30, 0.42);
+
+  reveal(ctx, t, 0.2, () => {
+    text(ctx, track.title || "未知曲目", 720, 946, { size: 56, weight: 600, display: true, color: rgba(INK, 1), align: "center", maxWidth: 1240 });
+    text(ctx, track.artist || "未知歌手", 720, 1002, { size: 32, color: rgba(INK_2, 1), align: "center", maxWidth: 1100 });
+    ctx.fillStyle = rgba(P.accent, 1);
+    rr(ctx, 720 - 32, 1038, 64, 3, 2);
+    ctx.fill();
+  });
+
+  const stats = [
+    { v: `${fmtInt(track.plays)} 次`, l: "播放" },
+    { v: formatListenDuration(track.total_ms), l: "累计时长" },
+    {
+      v: d.loopCount != null ? `${fmtInt(d.loopCount)} 遍` : `${Math.round(d.totalMs > 0 ? (track.total_ms / d.totalMs) * 100 : 0)}%`,
+      l: d.loopCount != null ? "单曲循环" : "占全年",
+    },
+  ];
+  stats.forEach((stat, i) => {
+    const cx = [390, 720, 1050][i];
+    reveal(ctx, t, 0.28 + i * 0.04, () => {
+      text(ctx, stat.v, cx, 1142, { size: 44, weight: 600, display: true, color: rgba(INK, 1), align: "center", maxWidth: 310 });
+      text(ctx, stat.l, cx, 1186, { size: 23, color: rgba(INK_3, 1), align: "center" });
+    }, 18);
+  });
+
+  reveal(ctx, t, 0.42, () => {
+    text(ctx, "有些歌，前奏一响，就是这一年。", 720, 1286, { size: 28, color: rgba(INK_2, 1), align: "center" });
+  });
+}
+
+function drawTopSongsPageSquare(s: Scene) {
+  const { ctx, P, d, data, assets, t } = s;
+  kickerAt(ctx, P, "年度歌单", SQ_M, 140, t, 0.02);
+  headlineAt(ctx, "听得最多的歌", SQ_M, 234, 800, t, 0.06, 58);
+  reveal(ctx, t, 0.1, () => {
+    text(ctx, `共 ${fmtInt(d.uniqueTracks)} 首歌陪你走过这一年。`, SQ_R, 230, { size: 24, color: rgba(INK_3, 1), align: "right" });
+  });
+
+  data.top_tracks.slice(0, 5).forEach((track, i) => {
+    const rowY = 310 + i * 200;
+    reveal(ctx, t, 0.1 + i * 0.05, () => {
+      text(ctx, pad2(i + 1), SQ_M, rowY + 118, {
+        size: 50,
+        weight: 700,
+        display: true,
+        color: i === 0 ? rgba(P.accent, 1) : rgba(INK, 0.24),
+      });
+      drawCoverRect(ctx, imgFor(assets, track.path), SQ_M + 84, rowY + 22, 144, 144, 16, track.title, P);
+      text(ctx, track.title || "未知曲目", SQ_M + 264, rowY + 86, { size: 40, weight: 600, color: rgba(INK, 1), maxWidth: SQ_W - 264 - 260 });
+      text(ctx, track.artist || "未知歌手", SQ_M + 264, rowY + 134, { size: 27, color: rgba(INK_3, 1), maxWidth: SQ_W - 264 - 260 });
+      text(ctx, `${fmtInt(track.plays)} 次`, SQ_R, rowY + 86, { size: 32, weight: 600, display: true, color: rgba(INK, 0.88), align: "right" });
+      text(ctx, formatListenDuration(track.total_ms), SQ_R, rowY + 134, { size: 25, color: rgba(INK_3, 1), align: "right" });
+      if (i < 4) {
+        ctx.strokeStyle = "rgba(255,255,255,0.07)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(SQ_M, rowY + 194);
+        ctx.lineTo(SQ_R, rowY + 194);
+        ctx.stroke();
+      }
+    }, 24);
+  });
+}
+
+function drawTopArtistPageSquare(s: Scene) {
+  const { ctx, P, d, data, assets, t } = s;
+  const artist = d.topArtist;
+  if (!artist) return;
+  const name = artist.artist || "未知歌手";
+  kickerAt(ctx, P, "年度歌手", SQ_M, 140, t, 0.02);
+  headlineAt(ctx, "TA 的声音，陪了你最久", SQ_M, 232, SQ_W, t, 0.06, 58);
+
+  reveal(ctx, t, 0.12, () => {
+    glow(ctx, 720, 456, 320, P.accent, 0.24);
+    ctx.beginPath();
+    ctx.arc(720, 456, 155, 0, Math.PI * 2);
+    ctx.strokeStyle = rgba(P.accent, 0.55);
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    coverShadow(ctx, 720 - 142, 456 - 142, 284, 284, 142);
+    drawCoverCircle(ctx, imgFor(assets, artist.path), 720, 456, 142, name, P);
+  }, 26, 0.42);
+
+  reveal(ctx, t, 0.2, () => {
+    text(ctx, name, 720, 712, { size: 64, weight: 700, display: true, color: rgba(INK, 1), align: "center", maxWidth: SQ_W });
+    text(ctx, `${fmtInt(artist.plays)} 次播放 · ${formatListenDuration(artist.total_ms)}`, 720, 768, {
+      size: 27,
+      color: rgba(INK_2, 1),
+      align: "center",
+      maxWidth: SQ_W,
+    });
+  });
+
+  reveal(ctx, t, 0.27, () => sharePill(ctx, P, d, 720, 798, 24, 52));
+
+  const others = data.top_artists.slice(1, 5);
+  if (others.length > 0) {
+    reveal(ctx, t, 0.32, () => text(ctx, "常听歌手", SQ_M, 924, { size: 24, color: rgba(INK_3, 1) }));
+    others.forEach((it, i) => {
+      const rowY = 944 + i * 70;
+      reveal(ctx, t, 0.34 + i * 0.04, () => {
+        text(ctx, pad2(i + 2), SQ_M, rowY + 44, { size: 25, weight: 600, display: true, color: rgba(INK, 0.3) });
+        text(ctx, it.artist || "未知歌手", SQ_M + 88, rowY + 46, { size: 31, weight: 500, color: rgba(INK, 0.92), maxWidth: SQ_W - 88 - 240 });
+        text(ctx, formatListenDuration(it.total_ms), SQ_R, rowY + 44, { size: 24, color: rgba(INK_3, 1), align: "right" });
+        if (i < others.length - 1) {
+          ctx.strokeStyle = "rgba(255,255,255,0.06)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(SQ_M + 88, rowY + 64);
+          ctx.lineTo(SQ_R, rowY + 64);
+          ctx.stroke();
+        }
+      }, 18);
+    });
+    reveal(ctx, t, 0.56, () => {
+      text(ctx, "同一个声音，陪你走过四季。", 720, 1284, { size: 27, color: rgba(INK_2, 1), align: "center" });
+    });
+  } else {
+    reveal(ctx, t, 0.36, () => {
+      text(ctx, "今年，TA 是你最常按下播放的名字。", 720, 1050, { size: 28, color: rgba(INK_2, 1), align: "center", maxWidth: SQ_W });
+      text(ctx, "同一个声音，陪你走过四季。", 720, 1190, { size: 27, color: rgba(INK_3, 1), align: "center", maxWidth: SQ_W });
+    });
+  }
+}
+
+function drawAlbumPageSquare(s: Scene) {
+  const { ctx, P, d, data, assets, t } = s;
+  const album = d.topAlbum;
+  if (!album) return;
+
+  kickerAt(ctx, P, "年度专辑", SQ_M, 140, t, 0.02);
+  headlineAt(ctx, "整张专辑，反复回响", SQ_M, 232, SQ_W, t, 0.06, 58);
+
+  reveal(ctx, t, 0.12, () => {
+    coverShadow(ctx, 490, 276, 460, 460, 26);
+    drawCoverRect(ctx, imgFor(assets, album.path), 490, 276, 460, 460, 26, album.album, P);
+  }, 30, 0.42);
+
+  reveal(ctx, t, 0.2, () => {
+    text(ctx, album.album, 720, 820, { size: 52, weight: 600, display: true, color: rgba(INK, 1), align: "center", maxWidth: SQ_W });
+    text(ctx, album.artist || "未知歌手", 720, 876, { size: 30, color: rgba(INK_2, 1), align: "center", maxWidth: 1100 });
+    text(ctx, `播放 ${fmtInt(album.plays)} 次 · ${formatListenDuration(album.total_ms)}`, 720, 932, {
+      size: 26,
+      color: rgba(INK_3, 1),
+      align: "center",
+      maxWidth: SQ_W,
+    });
+  });
+
+  const others = data.top_albums.slice(1, 3);
+  if (others.length > 0) {
+    reveal(ctx, t, 0.3, () => text(ctx, "另外常听的专辑", SQ_M, 1034, { size: 24, color: rgba(INK_3, 1) }));
+    others.forEach((it, i) => {
+      const rowY = 1058 + i * 118;
+      reveal(ctx, t, 0.32 + i * 0.05, () => {
+        drawCoverRect(ctx, imgFor(assets, it.path), SQ_M, rowY, 92, 92, 12, it.album, P);
+        text(ctx, it.album, SQ_M + 120, rowY + 38, { size: 29, weight: 500, color: rgba(INK, 0.92), maxWidth: SQ_W - 120 - 180 });
+        text(ctx, it.artist || "未知歌手", SQ_M + 120, rowY + 78, { size: 23, color: rgba(INK_3, 1), maxWidth: SQ_W - 120 - 180 });
+        text(ctx, `${fmtInt(it.plays)} 次`, SQ_R, rowY + 52, { size: 26, weight: 600, color: rgba(INK_2, 1), align: "right" });
+      }, 18);
+    });
+  } else {
+    reveal(ctx, t, 0.32, () => {
+      text(ctx, "一张专辑，从头听到尾。", 720, 1110, { size: 27, color: rgba(INK_2, 1), align: "center", maxWidth: SQ_W });
+    });
+  }
+}
+
+function drawClockPageSquare(s: Scene) {
+  const { ctx, P, d, data, t } = s;
+  kickerAt(ctx, P, "音乐生物钟", SQ_M, 140, t, 0.02);
+  headlineAt(ctx, "你最常在几点按下播放？", SQ_M, 232, SQ_W, t, 0.06, 56);
+
+  reveal(ctx, t, 0.12, () => {
+    const peakText = d.peakHour >= 0 ? `${pad2(d.peakHour)}:00` : "--:--";
+    setFont(ctx, 132, 700, true);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = rgba(P.accent, 1);
+    ctx.shadowColor = rgba(P.accent, 0.4);
+    ctx.shadowBlur = 50;
+    ctx.fillText(peakText, 720, 466);
+    ctx.shadowBlur = 0;
+    text(ctx, "今年最活跃的时段", 720, 524, { size: 25, color: rgba(INK_3, 1), align: "center" });
+  });
+
+  hourBarsAt(ctx, P, d, data.hour_hist, SQ_M, 952, SQ_W, 320, 10, 3, 20, t, 0.16);
+
+  reveal(ctx, t, 0.34, () => {
+    text(ctx, `深夜 0–5 点，你听了 ${fmtInt(d.lateNightPlays)} 首`, 720, 1068, { size: 29, color: rgba(INK_2, 1), align: "center" });
+    text(ctx, `占全年播放的 ${Math.round(d.lateNightShare * 100)}%`, 720, 1116, { size: 24, color: rgba(INK_3, 1), align: "center" });
+    text(ctx, peakCopy(d.peakHour), 720, 1264, { size: 30, color: rgba(INK_2, 1), align: "center", maxWidth: SQ_W });
+  }, 20);
+}
+
+function drawCalendarPageSquare(s: Scene) {
+  const { ctx, P, d, t } = s;
+  kickerAt(ctx, P, "音乐日历", SQ_M, 140, t, 0.02);
+  headlineAt(ctx, "有音乐的日子，都发着光", SQ_M, 232, SQ_W, t, 0.06, 58);
+
+  const stats = [
+    { v: `${fmtInt(d.daysListened)} 天`, l: "有音乐的日子" },
+    { v: `${fmtInt(d.longestStreak)} 天`, l: "最长连续" },
+    {
+      v: d.bestDay ? `${Number(d.bestDay.date.slice(5, 7))} 月 ${Number(d.bestDay.date.slice(8, 10))} 日` : "—",
+      l: "最投入的一天",
+    },
+  ];
+  stats.forEach((stat, i) => {
+    const cx = [300, 720, 1140][i];
+    reveal(ctx, t, 0.1 + i * 0.03, () => {
+      text(ctx, stat.v, cx, 330, { size: 44, weight: 600, display: true, color: i === 0 ? rgba(P.accent, 1) : rgba(INK, 1), align: "center", maxWidth: 320 });
+      text(ctx, stat.l, cx, 370, { size: 22, color: rgba(INK_3, 1), align: "center" });
+    }, 18);
+  });
+
+  // gridX=259 时，含左侧月份标签整体居中（左右各余约 120px）
+  reveal(ctx, t, 0.2, () => calendarMonthMatrix(ctx, P, d, 259, 432, 26, 32), 24, 0.42);
+  reveal(ctx, t, 0.36, () => heatLegendAt(ctx, P, 650, 856, 16, 18));
+
+  const monthPlays = new Array<number>(12).fill(0);
+  for (const rec of d.dailyByDate.values()) {
+    const m = Number(rec.date.slice(5, 7)) - 1;
+    if (m >= 0 && m < 12) monthPlays[m] += rec.plays;
+  }
+  const maxMonthPlays = Math.max(1, ...monthPlays);
+  const peakMonth = monthPlays.indexOf(maxMonthPlays);
+
+  reveal(ctx, t, 0.44, () => {
+    text(ctx, "每月听歌", SQ_M, 902, { size: 24, color: rgba(INK_3, 1) });
+    text(ctx, `最活跃：${peakMonth + 1} 月 · ${fmtInt(maxMonthPlays)} 次`, SQ_R, 902, { size: 22, color: rgba(P.accent, 1), align: "right" });
+
+    const baseY = 1140;
+    const maxH = 180;
+    const gap = 20;
+    const barW = (SQ_W - gap * 11) / 12;
+    for (let m = 0; m < 12; m++) {
+      const bx = SQ_M + m * (barW + gap);
+      const hgt = Math.max(monthPlays[m] > 0 ? 6 : 3, (monthPlays[m] / maxMonthPlays) * maxH);
+      ctx.fillStyle =
+        monthPlays[m] === 0 ? "rgba(255,255,255,0.06)" : m === peakMonth ? rgba(P.accent, 1) : rgba(P.accent, 0.3);
+      rr(ctx, bx, baseY - hgt, barW, hgt, Math.min(8, barW / 2));
+      ctx.fill();
+      text(ctx, `${m + 1} 月`, bx + barW / 2, baseY + 32, {
+        size: 18,
+        color: m === peakMonth ? rgba(P.accent, 1) : rgba(INK_3, 1),
+        align: "center",
+      });
+    }
+  }, 22, 0.42);
+
+  reveal(ctx, t, 0.52, () => {
+    const bestText = d.bestDay ? `最投入的一天，听了 ${formatListenDuration(d.bestDay.total_ms)}。` : "每一天的旋律，都值得被记住。";
+    text(ctx, bestText, 720, 1232, { size: 26, color: rgba(INK_2, 1), align: "center", maxWidth: SQ_W });
+    text(ctx, "音乐把平常的日子，串成了一条线。", 720, 1280, { size: 23, color: rgba(INK_3, 1), align: "center", maxWidth: SQ_W });
+  });
+}
+
+function drawDecadePageSquare(s: Scene) {
+  const { ctx, P, d, t } = s;
+  kickerAt(ctx, P, "年代偏好", SQ_M, 140, t, 0.02);
+  headlineAt(ctx, "你的耳朵，最常回到哪个年代？", SQ_M, 232, SQ_W, t, 0.06, 56);
+  if (d.favoriteDecade == null) return;
+
+  reveal(ctx, t, 0.12, () => {
+    setFont(ctx, 104, 700, true);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = rgba(P.accent, 1);
+    ctx.shadowColor = rgba(P.accent, 0.4);
+    ctx.shadowBlur = 46;
+    ctx.fillText(`${d.favoriteDecade} 年代`, 720, 446);
+    ctx.shadowBlur = 0;
+    text(ctx, "按曲目发行年份统计", 720, 506, { size: 25, color: rgba(INK_3, 1), align: "center" });
+  });
+
+  const rowH = Math.min(96, 540 / Math.max(1, d.decades.length));
+  decadeBarsAt(ctx, P, d, SQ_M, 580, SQ_W, rowH, 26, 24, t, 0.2);
+
+  reveal(ctx, t, 0.5, () => {
+    text(ctx, decadeCopy(d.favoriteDecade), 720, 1256, { size: 28, color: rgba(INK_2, 1), align: "center", maxWidth: SQ_W });
+  });
+}
+
+function drawFirstLastPageSquare(s: Scene) {
+  const { ctx, P, d, assets, t } = s;
+  kickerAt(ctx, P, "首尾曲", SQ_M, 140, t, 0.02);
+  headlineAt(ctx, "这一年的起点与终点", SQ_M, 232, SQ_W, t, 0.06, 58);
+  const first = d.firstEvent;
+  const last = d.lastEvent;
+  if (!first || !last) return;
+
+  const same = first.id === last.id && first.started_at === last.started_at;
+  if (same) {
+    eventCardRow(ctx, P, assets, first, "第一首 · 也是最后一首", SQ_M, 540, SQ_W, 368, t, 0.12);
+    reveal(ctx, t, 0.4, () => {
+      text(ctx, "这一年，你把这首歌听进了心里。", 720, 1050, { size: 28, color: rgba(INK_2, 1), align: "center", maxWidth: SQ_W });
+    });
+    return;
+  }
+
+  eventCardRow(ctx, P, assets, first, "第一首", SQ_M, 288, SQ_W, 368, t, 0.1);
+  reveal(ctx, t, 0.22, () => {
+    ctx.strokeStyle = rgba(P.accent, 0.45);
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 8]);
+    ctx.beginPath();
+    ctx.moveTo(720, 676);
+    ctx.lineTo(720, 728);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = rgba(P.accent, 0.9);
+    ctx.beginPath();
+    ctx.arc(720, 702, 5, 0, Math.PI * 2);
+    ctx.fill();
+  }, 10);
+  eventCardRow(ctx, P, assets, last, "最后一首", SQ_M, 748, SQ_W, 368, t, 0.26);
+
+  reveal(ctx, t, 0.5, () => {
+    text(ctx, `从《${first.title || "未知曲目"}》开始，到《${last.title || "未知曲目"}》结束，又是一年。`, 720, 1222, {
+      size: 27,
+      color: rgba(INK_2, 1),
+      align: "center",
+      maxWidth: SQ_W,
+    });
+    text(ctx, `${fmtMonthDay(first.started_at)} — ${fmtMonthDay(last.started_at)}`, 720, 1272, {
+      size: 24,
+      color: rgba(INK_3, 1),
+      align: "center",
+      maxWidth: SQ_W,
+    });
+  });
+}
+
+function drawEndingPageSquare(s: Scene) {
+  const { ctx, P, d, t } = s;
+  glow(ctx, 720, 420, 480, P.accent, 0.18);
+
+  reveal(ctx, t, 0.04, () => {
+    setFont(ctx, 300, 700, true);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.strokeStyle = "rgba(255,255,255,0.07)";
+    ctx.lineWidth = 2;
+    ctx.strokeText(String(d.year), 720, 540);
+  }, 20, 0.5);
+
+  reveal(ctx, t, 0.14, () => {
+    text(ctx, "音乐继续，故事未完", 720, 790, { size: 64, weight: 600, display: true, color: rgba(INK, 1), align: "center", maxWidth: SQ_W });
+  });
+
+  reveal(ctx, t, 0.22, () => {
+    text(ctx, `${d.totalText} · ${fmtInt(d.totalPlays)} 次播放 · ${fmtInt(d.uniqueTracks)} 首歌`, 720, 866, {
+      size: 28,
+      color: rgba(INK_2, 1),
+      align: "center",
+      maxWidth: SQ_W,
+    });
+    if (d.topArtist) {
+      text(ctx, `年度歌手 · ${d.topArtist.artist || "未知歌手"}`, 720, 918, { size: 27, color: rgba(P.accent, 1), align: "center", maxWidth: SQ_W });
+    }
+  });
+
+  reveal(ctx, t, 0.3, () => {
+    drawBrandBadge(ctx, P, 720, 990, 88);
+    text(ctx, "AxMusic", 720, 1148, { size: 26, weight: 600, display: true, color: rgba(INK, 0.55), align: "center" });
+    text(ctx, `生成于 ${fmtDateFull(new Date())}`, 720, 1194, { size: 21, color: rgba(INK, 0.28), align: "center" });
+  }, 20);
+}
+
+const WIDE_PAGE_MAP: Record<AnnualPageKind, PageFn> = {
+  cover: drawCoverPageWide,
+  overview: drawOverviewPageWide,
+  "top-song": drawTopSongPageWide,
+  "top-songs": drawTopSongsPageWide,
+  "top-artist": drawTopArtistPageWide,
+  album: drawAlbumPageWide,
+  clock: drawClockPageWide,
+  calendar: drawCalendarPageWide,
+  decade: drawDecadePageWide,
+  "first-last": drawFirstLastPageWide,
+  ending: drawEndingPageWide,
+};
+
+const SQUARE_PAGE_MAP: Record<AnnualPageKind, PageFn> = {
+  cover: drawCoverPageSquare,
+  overview: drawOverviewPageSquare,
+  "top-song": drawTopSongPageSquare,
+  "top-songs": drawTopSongsPageSquare,
+  "top-artist": drawTopArtistPageSquare,
+  album: drawAlbumPageSquare,
+  clock: drawClockPageSquare,
+  calendar: drawCalendarPageSquare,
+  decade: drawDecadePageSquare,
+  "first-last": drawFirstLastPageSquare,
+  ending: drawEndingPageSquare,
+};
+
 // ── 入口 ────────────────────────────────────────────────────────────
 
 export function renderAnnualPage(
@@ -3319,14 +4760,33 @@ export function renderAnnualPage(
   index: number,
   count: number,
   t: number,
+  ratio: PosterRatio = "9:16",
 ) {
   const accent = hexToRgb(accentHex) ?? [52, 211, 153];
   const P: Palette = { accent };
+  const size = getPosterSize(ratio);
   ctx.save();
-  ctx.clearRect(0, 0, POSTER_W, POSTER_H);
-  drawBackdrop(ctx, P, page === "cover" || page === "ending");
+  ctx.clearRect(0, 0, size.w, size.h);
+  drawBackdrop(ctx, P, page === "cover" || page === "ending", size.w, size.h);
 
   const s: Scene = { ctx, P, d, data, assets, t: Math.min(1, Math.max(0, t)) };
+
+  if (ratio === "16:9") {
+    WIDE_PAGE_MAP[page](s);
+    if (page !== "cover") chromeAt(ctx, P, d.year, WM, WR, 78);
+    footerAt(ctx, d.year, index, count, WM, WR, 1004, 1042);
+    ctx.restore();
+    return;
+  }
+
+  if (ratio === "1:1") {
+    SQUARE_PAGE_MAP[page](s);
+    if (page !== "cover") chromeAt(ctx, P, d.year, SQ_M, SQ_R, 78);
+    footerAt(ctx, d.year, index, count, SQ_M, SQ_R, 1344, 1384);
+    ctx.restore();
+    return;
+  }
+
   switch (page) {
     case "cover":
       drawCoverPage(s);

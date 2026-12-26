@@ -57,6 +57,13 @@
   display: flex;
   gap: 6px;
   margin-left: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.annual-years::-webkit-scrollbar {
+  display: none;
 }
 
 .annual-year {
@@ -91,7 +98,8 @@
 }
 
 .annual-close {
-  margin-left: auto;
+  margin-left: 0;
+  flex-shrink: 0;
   width: 34px;
   height: 34px;
   display: grid;
@@ -106,6 +114,89 @@
 .annual-close:hover {
   background: rgba(255, 255, 255, 0.15);
   color: #fff;
+}
+
+.annual-top-right {
+  margin-left: auto;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.annual-theme-bar {
+  margin-left: 0;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.annual-theme-label {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.42);
+  white-space: nowrap;
+}
+
+.annual-theme-follow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: transparent;
+  color: rgba(255, 255, 255, 0.66);
+  font-size: 12px;
+  white-space: nowrap;
+  transition: background var(--dur) var(--ease-out), color var(--dur) var(--ease-out),
+    border-color var(--dur) var(--ease-out);
+}
+
+.annual-theme-follow:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.annual-theme-follow.active {
+  border-color: rgba(var(--accent-rgb), 0.55);
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.annual-theme-follow-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.22);
+}
+
+.annual-theme-dots {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.annual-theme-dot {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  transition: transform var(--dur) var(--ease-out), box-shadow var(--dur) var(--ease-out);
+}
+
+.annual-theme-dot:hover {
+  transform: scale(1.18);
+}
+
+/* 选中用白色外环标记，不只依赖颜色本身区分 */
+.annual-theme-dot.active {
+  transform: scale(1.05);
+  box-shadow: 0 0 0 2px #0b0e15, 0 0 0 4px rgba(255, 255, 255, 0.88);
 }
 
 .annual-stage {
@@ -373,10 +464,7 @@
 }
 
 .annual-ratio-switch {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -493,6 +581,28 @@
     display: none;
   }
 
+  .annual-top-right {
+    gap: 10px;
+  }
+
+  .annual-theme-label {
+    display: none;
+  }
+
+  .annual-theme-dots {
+    gap: 5px;
+  }
+
+  .annual-theme-dot {
+    width: 15px;
+    height: 15px;
+  }
+
+  .annual-ratio-btn {
+    padding: 0 8px;
+    gap: 4px;
+  }
+
   .annual-dots {
     bottom: 30px;
   }
@@ -511,6 +621,25 @@
   }
 }
 
+@media (max-width: 860px) {
+  .annual-theme-follow {
+    width: 26px;
+    padding: 0;
+  }
+
+  .annual-theme-follow-text {
+    display: none;
+  }
+
+  .annual-ratio-btn svg {
+    display: none;
+  }
+
+  .annual-heading {
+    display: none;
+  }
+}
+
 @media (max-width: 760px) {
   .annual-btn {
     padding: 0 10px;
@@ -522,8 +651,16 @@
   }
 
   .annual-ratio-btn {
-    padding: 0 8px;
-    gap: 4px;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+
+  .annual-theme-bar {
+    gap: 6px;
+  }
+
+  .annual-top-right {
+    gap: 8px;
   }
 }
 

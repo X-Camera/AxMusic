@@ -18,34 +18,33 @@ import {
 import { api } from "../../lib/api";
 import { alertText } from "../../lib/dialog";
 import { friendlyErr } from "../../lib/errors";
-import type { AnnualReport, ListenYear } from "../../lib/types";
+import { COLOR_SCHEMES } from "../../lib/colorScheme";
+import type { AnnualReport, ColorScheme, ListenYear } from "../../lib/types";
 import {
   ANNUAL_PAGE_LABELS,
-  POSTER_H,
-  POSTER_W,
   annualPageKinds,
   deriveAnnual,
-  getSummarySize,
+  getPosterSize,
   readAccentHex,
   renderAnnualPage,
   renderAnnualSummary,
   type AnnualAssets,
   type AnnualPageKind,
-  type SummaryRatio,
+  type PosterRatio,
 } from "./annualReportRender";
 import "./AnnualReport.css";
 
-const SUMMARY_RATIO_OPTIONS: {
-  ratio: SummaryRatio;
+const RATIO_OPTIONS: {
+  ratio: PosterRatio;
   label: string;
   hint: string;
   Icon: typeof Square;
 }[] = [
   {
-    ratio: "9:16",
-    label: "9:16",
-    hint: "竖版 9:16（1080×1920）",
-    Icon: RectangleVertical,
+    ratio: "16:9",
+    label: "16:9",
+    hint: "横版 16:9（1920×1080）",
+    Icon: RectangleHorizontal,
   },
   {
     ratio: "1:1",
@@ -54,12 +53,44 @@ const SUMMARY_RATIO_OPTIONS: {
     Icon: Square,
   },
   {
-    ratio: "16:9",
-    label: "16:9",
-    hint: "横版 16:9（1920×1080）",
-    Icon: RectangleHorizontal,
+    ratio: "9:16",
+    label: "9:16",
+    hint: "竖版 9:16（1080×1920）",
+    Icon: RectangleVertical,
   },
 ];
+
+/** 年度报告主题色：skin = 跟随当前软件皮肤，其余对应七套皮肤色板 */
+type AnnualThemeId = "skin" | ColorScheme;
+
+const ANNUAL_THEME_KEY = "axmusic.annual.theme";
+
+/** 弹层 UI 用 accent 家族，取值与 tokens.css 暗色皮肤一致（与色板圆点同色） */
+const ANNUAL_THEME_UI: Record<
+  ColorScheme,
+  { solid: string; strong: string; rgb: string; onAccent: string }
+> = {
+  nebula: { solid: "#7c6af2", strong: "#6a58e8", rgb: "124, 106, 242", onAccent: "#ffffff" },
+  sky: { solid: "#5b9dff", strong: "#4580e6", rgb: "91, 157, 255", onAccent: "#ffffff" },
+  jade: { solid: "#34d399", strong: "#2bbf8a", rgb: "52, 211, 153", onAccent: "#06281c" },
+  rose: { solid: "#f472b6", strong: "#ec4899", rgb: "244, 114, 182", onAccent: "#3d0a28" },
+  amber: { solid: "#f5a524", strong: "#e09400", rgb: "245, 165, 36", onAccent: "#211600" },
+  coral: { solid: "#ff7a5c", strong: "#f06543", rgb: "255, 122, 92", onAccent: "#2b1208" },
+  graphite: { solid: "#c5cad3", strong: "#8b93a5", rgb: "168, 176, 190", onAccent: "#1a1d26" },
+};
+
+function isAnnualThemeId(v: string | null): v is AnnualThemeId {
+  return v === "skin" || COLOR_SCHEMES.some((s) => s.id === v);
+}
+
+function readSavedAnnualTheme(): AnnualThemeId {
+  try {
+    const saved = window.localStorage.getItem(ANNUAL_THEME_KEY);
+    return isAnnualThemeId(saved) ? saved : "skin";
+  } catch {
+    return "skin";
+  }
+}
 
 interface CoverTarget {
   path: string;
@@ -138,17 +169,52 @@ export function AnnualReportOverlay({
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [savingSummary, setSavingSummary] = useState(false);
   const [summarySaved, setSummarySaved] = useState(false);
-  const [summaryRatio, setSummaryRatioState] = useState<SummaryRatio>("9:16");
+  // 桌面端默认 16:9 宽屏构图，每次打开报告回到默认（不持久化，避免上次的竖屏设置残留）
+  const [ratio, setRatioState] = useState<PosterRatio>("16:9");
+  const [themeId, setThemeIdState] = useState<AnnualThemeId>(() => readSavedAnnualTheme());
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  // 入场动画只在打开总结图后首次绘制时播一次；切换比例等后续重绘直接出完整画面，避免闪动
+  // 入场动画只在首次绘制时播一次；切换比例/主题色等后续重绘直接出完整画面，避免闪动
   const summaryOpenedPaintedRef = useRef(false);
-  const accentHex = useMemo(() => readAccentHex(), []);
+  const lastAccentRef = useRef<string | null>(null);
+  const lastRatioRef = useRef<PosterRatio>("16:9");
+  const skinAccentHex = useMemo(() => readAccentHex(), []);
+  const themeScheme = useMemo(
+    () => (themeId === "skin" ? null : COLOR_SCHEMES.find((s) => s.id === themeId) ?? null),
+    [themeId],
+  );
+  const accentHex = themeScheme ? themeScheme.dark.accent : skinAccentHex;
 
-  const summarySize = useMemo(() => getSummarySize(summaryRatio), [summaryRatio]);
+  const setThemeId = useCallback((id: AnnualThemeId) => {
+    setThemeIdState(id);
+    try {
+      window.localStorage.setItem(ANNUAL_THEME_KEY, id);
+    } catch {
+      // 存储不可用时不影响当次使用
+    }
+  }, []);
 
-  const setSummaryRatio = useCallback((ratio: SummaryRatio) => {
-    setSummaryRatioState(ratio);
+  const overlayThemeStyle = useMemo<React.CSSProperties | undefined>(() => {
+    if (!themeScheme) return undefined;
+    const ui = ANNUAL_THEME_UI[themeScheme.id];
+    return {
+      "--accent": themeScheme.dark.accent,
+      "--accent-solid": ui.solid,
+      "--accent-strong": ui.strong,
+      "--accent-rgb": ui.rgb,
+      "--accent-glow": `rgba(${ui.rgb}, 0.35)`,
+      "--accent-soft": `rgba(${ui.rgb}, 0.22)`,
+      "--on-accent": ui.onAccent,
+    } as React.CSSProperties;
+  }, [themeScheme]);
+
+  const themeNameSuffix = themeScheme ? `-${themeScheme.label}` : "";
+
+  const posterSize = useMemo(() => getPosterSize(ratio), [ratio]);
+
+  const setRatio = useCallback((nextRatio: PosterRatio) => {
+    setRatioState(nextRatio);
     setSummarySaved(false);
+    setSavedInfo(null);
   }, []);
 
   const derived = useMemo(() => (report ? deriveAnnual(report, year) : null), [report, year]);
@@ -290,14 +356,18 @@ export function AnnualReportOverlay({
     if (!ctx) return;
     const kind = summaryOpen ? null : pages[Math.min(pageIdx, pages.length - 1)];
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const instant = summaryOpen && summaryOpenedPaintedRef.current;
+    const accentChanged = lastAccentRef.current !== accentHex;
+    lastAccentRef.current = accentHex;
+    const ratioChanged = lastRatioRef.current !== ratio;
+    lastRatioRef.current = ratio;
+    const instant = accentChanged || ratioChanged || (summaryOpen && summaryOpenedPaintedRef.current);
     summaryOpenedPaintedRef.current = summaryOpen;
     const start = performance.now();
     let raf = 0;
     const tick = (now: number) => {
       const t = reduce || instant ? 1 : Math.min(1, (now - start) / 900);
       if (summaryOpen) {
-        renderAnnualSummary(ctx, report, derived, covers, accentHex, t, summaryRatio);
+        renderAnnualSummary(ctx, report, derived, covers, accentHex, t, ratio);
       } else if (kind) {
         renderAnnualPage(
           ctx,
@@ -309,13 +379,14 @@ export function AnnualReportOverlay({
           pageIdx,
           pages.length,
           t,
+          ratio,
         );
       }
       if (t < 1) raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [report, derived, pages, pageIdx, covers, busy, accentHex, summaryOpen, summaryRatio]);
+  }, [report, derived, pages, pageIdx, covers, busy, accentHex, summaryOpen, ratio]);
 
   const next = useCallback(() => {
     setPageIdx((i) => Math.min(Math.max(0, pages.length - 1), i + 1));
@@ -348,25 +419,26 @@ export function AnnualReportOverlay({
     return () => window.removeEventListener("keydown", onKey);
   }, [next, prev, requestClose, summaryOpen]);
 
+  // 默认 16:9 不带比例后缀；切到 1:1 / 9:16 时文件名标明比例避免覆盖
+  const ratioNameSuffix = ratio === "16:9" ? "" : ratio === "1:1" ? "-方形1x1" : "-9x16";
+
   const fileName = useCallback(
     (index: number) =>
-      `AxMusic-${year}-年度听歌报告-${String(index + 1).padStart(2, "0")}.png`,
-    [year],
+      `AxMusic-${year}-年度听歌报告-${String(index + 1).padStart(2, "0")}${ratioNameSuffix}${themeNameSuffix}.png`,
+    [year, ratioNameSuffix, themeNameSuffix],
   );
   const summaryFileName = useCallback(
-    () =>
-      summaryRatio === "9:16"
-        ? `AxMusic-${year}-年度听歌报告-总结.png`
-        : `AxMusic-${year}-年度听歌报告-总结-${summaryRatio === "1:1" ? "方形1x1" : "16x9"}.png`,
-    [year, summaryRatio],
+    () => `AxMusic-${year}-年度听歌报告-总结${ratioNameSuffix}${themeNameSuffix}.png`,
+    [year, ratioNameSuffix, themeNameSuffix],
   );
 
   const renderPageDataUrl = useCallback(
     (index: number): string => {
       if (!report || !derived || pages.length === 0) throw new Error("报告还没准备好");
+      const size = getPosterSize(ratio);
       const canvas = document.createElement("canvas");
-      canvas.width = POSTER_W;
-      canvas.height = POSTER_H;
+      canvas.width = size.w;
+      canvas.height = size.h;
       const ctx = canvas.getContext("2d");
       if (!ctx) throw new Error("无法创建画布");
       renderAnnualPage(
@@ -379,23 +451,24 @@ export function AnnualReportOverlay({
         index,
         pages.length,
         1,
+        ratio,
       );
       return canvas.toDataURL("image/png");
     },
-    [report, derived, pages, covers, accentHex],
+    [report, derived, pages, covers, accentHex, ratio],
   );
 
   const renderSummaryDataUrl = useCallback((): string => {
     if (!report || !derived) throw new Error("报告还没准备好");
-    const size = getSummarySize(summaryRatio);
+    const size = getPosterSize(ratio);
     const canvas = document.createElement("canvas");
     canvas.width = size.w;
     canvas.height = size.h;
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("无法创建画布");
-    renderAnnualSummary(ctx, report, derived, covers, accentHex, 1, summaryRatio);
+    renderAnnualSummary(ctx, report, derived, covers, accentHex, 1, ratio);
     return canvas.toDataURL("image/png");
-  }, [report, derived, covers, accentHex, summaryRatio]);
+  }, [report, derived, covers, accentHex, ratio]);
 
   async function saveOnePage() {
     if (savingAll || savingOne || busy || pages.length === 0) return;
@@ -490,6 +563,7 @@ export function AnnualReportOverlay({
   return (
     <div
       className="annual-overlay"
+      style={overlayThemeStyle}
       role="dialog"
       aria-modal="true"
       aria-label={`${year} 年度听歌报告`}
@@ -517,6 +591,57 @@ export function AnnualReportOverlay({
             </button>
           ))}
         </div>
+        <div className="annual-top-right">
+          <div className="annual-ratio-switch" role="group" aria-label="画面比例">
+            {RATIO_OPTIONS.map(({ ratio: r, label, hint, Icon }) => (
+              <button
+                key={r}
+                type="button"
+                className={`annual-ratio-btn${ratio === r ? " active" : ""}`}
+                aria-pressed={ratio === r}
+                title={hint}
+                disabled={savingAll || savingSummary}
+                onClick={() => setRatio(r)}
+              >
+                <Icon size={14} /> {label}
+              </button>
+            ))}
+          </div>
+          <div className="annual-theme-bar" role="group" aria-label="报告主题色">
+            <span className="annual-theme-label">主题色</span>
+            <button
+              type="button"
+              className={`annual-theme-follow${themeId === "skin" ? " active" : ""}`}
+              aria-pressed={themeId === "skin"}
+              title="跟随当前软件皮肤"
+              onClick={() => setThemeId("skin")}
+            >
+              <span
+                className="annual-theme-follow-dot"
+                style={{ background: skinAccentHex }}
+                aria-hidden
+              />
+              <span className="annual-theme-follow-text">跟随皮肤</span>
+            </button>
+            <div className="annual-theme-dots">
+              {COLOR_SCHEMES.map((s) => {
+                const active = themeId === s.id;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`annual-theme-dot${active ? " active" : ""}`}
+                    style={{ background: s.dark.solid }}
+                    aria-label={`主题色：${s.label}`}
+                    aria-pressed={active}
+                    title={s.label}
+                    onClick={() => setThemeId(s.id)}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        </div>
         <button
           type="button"
           className="annual-close"
@@ -532,17 +657,13 @@ export function AnnualReportOverlay({
       <div className="annual-stage" onClick={handleStageClick}>
         <div
           className={`annual-frame${busy ? " loading" : ""}${
-            summaryOpen && summaryRatio === "1:1"
-              ? " ratio-square"
-              : summaryOpen && summaryRatio === "16:9"
-                ? " ratio-wide"
-                : ""
+            ratio === "1:1" ? " ratio-square" : ratio === "16:9" ? " ratio-wide" : ""
           }`}
         >
           <canvas
             ref={canvasRef}
-            width={summaryOpen ? summarySize.w : POSTER_W}
-            height={summaryOpen ? summarySize.h : POSTER_H}
+            width={posterSize.w}
+            height={posterSize.h}
             aria-label={
               summaryOpen
                 ? `${year} 年度总结图`
@@ -602,23 +723,8 @@ export function AnnualReportOverlay({
               </button>
               {summarySaved && <span className="annual-summary-saved">已保存</span>}
             </div>
-            <div className="annual-ratio-switch" role="group" aria-label="总结图比例">
-              {SUMMARY_RATIO_OPTIONS.map(({ ratio, label, hint, Icon }) => (
-                <button
-                  key={ratio}
-                  type="button"
-                  className={`annual-ratio-btn${summaryRatio === ratio ? " active" : ""}`}
-                  aria-pressed={summaryRatio === ratio}
-                  title={hint}
-                  disabled={savingSummary || savingAll}
-                  onClick={() => setSummaryRatio(ratio)}
-                >
-                  <Icon size={14} /> {label}
-                </button>
-              ))}
-            </div>
             <div className="annual-page-label">
-              {`全部内容总结 · ${summarySize.w}×${summarySize.h}`}
+              {`全部内容总结 · ${posterSize.w}×${posterSize.h}`}
             </div>
           </>
         ) : (
