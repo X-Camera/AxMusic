@@ -7,8 +7,11 @@ import {
   FolderOpen,
   Images,
   Loader2,
+  RectangleHorizontal,
+  RectangleVertical,
   RotateCcw,
   ScrollText,
+  Square,
   X,
 } from "lucide-react";
 
@@ -20,17 +23,43 @@ import {
   ANNUAL_PAGE_LABELS,
   POSTER_H,
   POSTER_W,
-  SUMMARY_H,
-  SUMMARY_W,
   annualPageKinds,
   deriveAnnual,
+  getSummarySize,
   readAccentHex,
   renderAnnualPage,
   renderAnnualSummary,
   type AnnualAssets,
   type AnnualPageKind,
+  type SummaryRatio,
 } from "./annualReportRender";
 import "./AnnualReport.css";
+
+const SUMMARY_RATIO_OPTIONS: {
+  ratio: SummaryRatio;
+  label: string;
+  hint: string;
+  Icon: typeof Square;
+}[] = [
+  {
+    ratio: "9:16",
+    label: "9:16",
+    hint: "竖版 9:16（1080×1920）",
+    Icon: RectangleVertical,
+  },
+  {
+    ratio: "1:1",
+    label: "1:1",
+    hint: "方形 1:1（1440×1440）",
+    Icon: Square,
+  },
+  {
+    ratio: "16:9",
+    label: "16:9",
+    hint: "横版 16:9（1920×1080）",
+    Icon: RectangleHorizontal,
+  },
+];
 
 interface CoverTarget {
   path: string;
@@ -109,8 +138,18 @@ export function AnnualReportOverlay({
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [savingSummary, setSavingSummary] = useState(false);
   const [summarySaved, setSummarySaved] = useState(false);
+  const [summaryRatio, setSummaryRatioState] = useState<SummaryRatio>("9:16");
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  // 入场动画只在打开总结图后首次绘制时播一次；切换比例等后续重绘直接出完整画面，避免闪动
+  const summaryOpenedPaintedRef = useRef(false);
   const accentHex = useMemo(() => readAccentHex(), []);
+
+  const summarySize = useMemo(() => getSummarySize(summaryRatio), [summaryRatio]);
+
+  const setSummaryRatio = useCallback((ratio: SummaryRatio) => {
+    setSummaryRatioState(ratio);
+    setSummarySaved(false);
+  }, []);
 
   const derived = useMemo(() => (report ? deriveAnnual(report, year) : null), [report, year]);
   const pages = useMemo<AnnualPageKind[]>(
@@ -129,6 +168,7 @@ export function AnnualReportOverlay({
     setSavedInfo(null);
     setSummaryOpen(false);
     setSummarySaved(false);
+    summaryOpenedPaintedRef.current = false;
     const since = new Date(year, 0, 1).getTime();
     const until = new Date(year + 1, 0, 1).getTime();
     api
@@ -250,12 +290,14 @@ export function AnnualReportOverlay({
     if (!ctx) return;
     const kind = summaryOpen ? null : pages[Math.min(pageIdx, pages.length - 1)];
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const instant = summaryOpen && summaryOpenedPaintedRef.current;
+    summaryOpenedPaintedRef.current = summaryOpen;
     const start = performance.now();
     let raf = 0;
     const tick = (now: number) => {
-      const t = reduce ? 1 : Math.min(1, (now - start) / 900);
+      const t = reduce || instant ? 1 : Math.min(1, (now - start) / 900);
       if (summaryOpen) {
-        renderAnnualSummary(ctx, report, derived, covers, accentHex, t);
+        renderAnnualSummary(ctx, report, derived, covers, accentHex, t, summaryRatio);
       } else if (kind) {
         renderAnnualPage(
           ctx,
@@ -273,7 +315,7 @@ export function AnnualReportOverlay({
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [report, derived, pages, pageIdx, covers, busy, accentHex, summaryOpen]);
+  }, [report, derived, pages, pageIdx, covers, busy, accentHex, summaryOpen, summaryRatio]);
 
   const next = useCallback(() => {
     setPageIdx((i) => Math.min(Math.max(0, pages.length - 1), i + 1));
@@ -312,8 +354,11 @@ export function AnnualReportOverlay({
     [year],
   );
   const summaryFileName = useCallback(
-    () => `AxMusic-${year}-年度听歌报告-总结.png`,
-    [year],
+    () =>
+      summaryRatio === "9:16"
+        ? `AxMusic-${year}-年度听歌报告-总结.png`
+        : `AxMusic-${year}-年度听歌报告-总结-${summaryRatio === "1:1" ? "方形1x1" : "16x9"}.png`,
+    [year, summaryRatio],
   );
 
   const renderPageDataUrl = useCallback(
@@ -342,14 +387,15 @@ export function AnnualReportOverlay({
 
   const renderSummaryDataUrl = useCallback((): string => {
     if (!report || !derived) throw new Error("报告还没准备好");
+    const size = getSummarySize(summaryRatio);
     const canvas = document.createElement("canvas");
-    canvas.width = SUMMARY_W;
-    canvas.height = SUMMARY_H;
+    canvas.width = size.w;
+    canvas.height = size.h;
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("无法创建画布");
-    renderAnnualSummary(ctx, report, derived, covers, accentHex, 1);
+    renderAnnualSummary(ctx, report, derived, covers, accentHex, 1, summaryRatio);
     return canvas.toDataURL("image/png");
-  }, [report, derived, covers, accentHex]);
+  }, [report, derived, covers, accentHex, summaryRatio]);
 
   async function saveOnePage() {
     if (savingAll || savingOne || busy || pages.length === 0) return;
@@ -419,6 +465,7 @@ export function AnnualReportOverlay({
 
   function openSummary() {
     setSummarySaved(false);
+    summaryOpenedPaintedRef.current = false;
     setSummaryOpen(true);
   }
 
@@ -483,11 +530,19 @@ export function AnnualReportOverlay({
       </header>
 
       <div className="annual-stage" onClick={handleStageClick}>
-        <div className={`annual-frame${busy ? " loading" : ""}`}>
+        <div
+          className={`annual-frame${busy ? " loading" : ""}${
+            summaryOpen && summaryRatio === "1:1"
+              ? " ratio-square"
+              : summaryOpen && summaryRatio === "16:9"
+                ? " ratio-wide"
+                : ""
+          }`}
+        >
           <canvas
             ref={canvasRef}
-            width={POSTER_W}
-            height={POSTER_H}
+            width={summaryOpen ? summarySize.w : POSTER_W}
+            height={summaryOpen ? summarySize.h : POSTER_H}
             aria-label={
               summaryOpen
                 ? `${year} 年度总结图`
@@ -547,7 +602,24 @@ export function AnnualReportOverlay({
               </button>
               {summarySaved && <span className="annual-summary-saved">已保存</span>}
             </div>
-            <div className="annual-page-label">全部内容总结</div>
+            <div className="annual-ratio-switch" role="group" aria-label="总结图比例">
+              {SUMMARY_RATIO_OPTIONS.map(({ ratio, label, hint, Icon }) => (
+                <button
+                  key={ratio}
+                  type="button"
+                  className={`annual-ratio-btn${summaryRatio === ratio ? " active" : ""}`}
+                  aria-pressed={summaryRatio === ratio}
+                  title={hint}
+                  disabled={savingSummary || savingAll}
+                  onClick={() => setSummaryRatio(ratio)}
+                >
+                  <Icon size={14} /> {label}
+                </button>
+              ))}
+            </div>
+            <div className="annual-page-label">
+              {`全部内容总结 · ${summarySize.w}×${summarySize.h}`}
+            </div>
           </>
         ) : (
           <>
